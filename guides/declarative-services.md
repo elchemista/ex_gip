@@ -34,13 +34,64 @@ A caller can import a trusted local service module with `imports: [Beta.Service]
 
 ## Start a node
 
-A basic receiver starts with one supervisor child.
+`ExGIP.Node` is an OTP supervisor for one service. Its gateway is the process
+that handles requests, checks policy and owns the journal. Configure a
+listener to accept incoming network packets and a worker to process accepted
+requests. These run as separate children of the node alongside the gateway.
+
+`Beta.Service` is the [receiver module defined in the README](../README.md#define-the-receiving-service).
+Put its private signing seed, trusted public keys, listener and worker
+settings under `config :ex_gip, Beta.Service, ...` in `config/runtime.exs`.
+Then add the node to your application's supervisor.
 
 ```elixir
 {ExGIP.Node, Beta.Service}
 ```
 
-Set its name, secret, peers and extensions in `config/runtime.exs`. For an embedded domain or test, use `{ExGIP.Node, {Beta.Service, options}}` to override deployment config for that child. The service module is the default registered name. A custom `:name` can be a standard OTP name and should then be used in gateway calls.
+To initialize directly from a script or test, call `ExGIP.Node.start_link/1`
+with the service and its options. For example, generate temporary keys and
+start Beta's gateway and a listener on an available port.
+
+```elixir
+{alpha_public_key, alpha_signing_seed} = :crypto.generate_key(:eddsa, :ed25519)
+{beta_public_key, beta_signing_seed} = :crypto.generate_key(:eddsa, :ed25519)
+
+{:ok, beta_node} =
+  ExGIP.Node.start_link(
+    {Beta.Service,
+     secret: beta_signing_seed,
+     peers: %{"https://alpha.example" => alpha_public_key},
+     listener: [port: 0],
+     worker: true}
+  )
+```
+
+`beta_node` is the supervisor PID. The gateway is registered under
+`Beta.Service` by default, so use `Beta.Service` with gateway functions such
+as `ExGIP.put_relation/2`. Set `:name` to use a different gateway name. Use
+`alpha_signing_seed` and `beta_public_key` when starting Alpha. The
+[runnable example](../examples/declarative.exs) shows how to read the port
+assigned to the listener and use it in the caller's route.
+
+Install the bilateral relationship in Beta's local gateway after startup
+and before Alpha submits a request. Its kind matches the capability's
+`relation :resource_partner` declaration. Its ID and generation match the
+caller's route.
+
+```elixir
+:ok =
+  ExGIP.put_relation(Beta.Service, %{
+    "id" => "capacity-partners",
+    "generation" => 1,
+    "kind" => "resource_partner",
+    "state" => "active",
+    "parties" => ["https://alpha.example", "https://beta.example"]
+  })
+```
+
+For an embedded domain or test launched by an existing supervisor, use
+`{ExGIP.Node, {Beta.Service, options}}` to pass these options through the
+child specification.
 
 - `listener: [port: 4000]` starts the Bandit convenience listener with HTTP and WebSocket.
 - `listener: [port: 4000, carriers: [:websocket]]` enables discovery and WebSocket.
@@ -77,22 +128,57 @@ example](../examples/federation.exs) for that entry point.
 
 ## Configure a caller once
 
+`Alpha.Service` defines the caller's identity and permits sending proposals
+and observation requests to Beta. The caller has no local capabilities in
+this example.
+
 ```elixir
+defmodule Alpha.Service do
+  use ExGIP.Service
+  @behaviour ExGIP.Governance
+
+  identity "https://alpha.example"
+
+  @impl true
+  def disclose?(doc, _context) do
+    doc["to"] == "https://beta.example" and doc["type"] in ["request", "event_request"]
+  end
+end
+```
+
+With `Beta.Service` available to the caller application, import its
+contracts directly and configure the `:search` route in `config/runtime.exs`.
+The example assumes Beta listens on the same host on port 4000. Supply the
+caller's seed and Beta's public key as Base64 strings for their 32-byte values.
+
+```elixir
+import Config
+
 config :ex_gip, Alpha.Service,
-  secret: alpha_signing_seed,
-  peers: %{"https://beta.example" => beta_public_key},
+  secret: Base.decode64!(System.fetch_env!("ALPHA_SIGNING_SEED")),
+  peers: %{"https://beta.example" => Base.decode64!(System.fetch_env!("BETA_PUBLIC_KEY"))},
   imports: [Beta.Service],
   routes: [
     search: [
       peer: Beta.Service,
       capability: "capacity.search@1.0",
       relation: {"capacity-partners", 1},
-      transport: {:websocket, url: "ws://127.0.0.1:4000/gip/ws"}
+      transport: {:http, url: "http://127.0.0.1:4000/gip"}
     ]
   ]
 ```
 
-Each route addresses an explicitly trusted peer. Use `purpose:` when the selected capability advertises several purposes. A single advertised purpose is resolved when the gateway starts. Provide an exact version when several versions share the same capability ID. The route deadline defaults to 300 seconds and can be set with `ttl:`. A module implementing `ExGIP.Transport` can be selected as `{MyCarrier, options}`.
+Add `{ExGIP.Node, Alpha.Service}` to the caller's supervisor. The `:search`
+route names the destination, capability and relationship. On Beta,
+`handler :search` selects the local `search/3` function. Use
+`imports: [{:directory, path}]` and `peer: "https://beta.example"` when Alpha
+loads a published bundle in place of Beta's Elixir module.
+
+Use `purpose:` when the capability advertises several purposes. A single
+advertised purpose is resolved when the gateway starts. Provide an exact
+version when several versions share the same capability ID. The route
+deadline defaults to 300 seconds and can be set with `ttl:`. A module
+implementing `ExGIP.Transport` can be selected as `{MyCarrier, options}`.
 
 ```elixir
 {:ok, handle} = ExGIP.submit(Alpha.Service, :search, %{"pool_ref" => "public"}, id: "work-41")

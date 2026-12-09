@@ -1,10 +1,11 @@
-defmodule Declarative.Beta do
+defmodule Beta.Service do
   use ExGIP.Service
   @behaviour ExGIP.Governance
 
   identity("https://beta.example", name: "Beta")
 
   capability "capacity.search" do
+    version("1.0")
     interaction(:query)
 
     input(%{
@@ -42,7 +43,7 @@ defmodule Declarative.Beta do
   end
 end
 
-defmodule Declarative.Alpha do
+defmodule Alpha.Service do
   use ExGIP.Service
   @behaviour ExGIP.Governance
 
@@ -54,7 +55,8 @@ defmodule Declarative.Alpha do
   end
 end
 
-alias Declarative.{Alpha, Beta}
+alias Alpha.Service, as: Alpha
+alias Beta.Service, as: Beta
 alias ExGIP.{HTTP, Node}
 
 {alpha_key, alpha_seed} = :crypto.generate_key(:eddsa, :ed25519)

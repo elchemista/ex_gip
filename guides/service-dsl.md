@@ -1,7 +1,8 @@
 # Declare a service and export its contracts
 
-A service module defines a domain identity and its public capabilities. Keep
-the declaration in the application and generate JSON for partners and tooling.
+A service module defines a domain identity and its public capabilities. This
+is the receiver from the [README](../README.md#define-the-receiving-service),
+with its input schema moved to a reusable provider.
 
 ```elixir
 defmodule Beta.Schemas.Search do
@@ -20,6 +21,7 @@ end
 
 defmodule Beta.Service do
   use ExGIP.Service
+  @behaviour ExGIP.Governance
 
   identity "https://beta.example", name: "Beta"
 
@@ -27,7 +29,13 @@ defmodule Beta.Service do
     version "1.0"
     interaction :query
     input Beta.Schemas.Search
-    output %{type: :object, properties: %{units: %{type: :array}}}
+
+    output %{
+      type: :object,
+      required: ["matching"],
+      properties: %{matching: %{type: :string}},
+      additionalProperties: false
+    }
 
     governance do
       purpose :capacity_planning
@@ -37,8 +45,16 @@ defmodule Beta.Service do
     handler :search
   end
 
-  defp search(_request, resources, _context) do
-    {:ok, %{"units" => []}, resources}
+  @impl true
+  def disclose?(doc, _context),
+    do: doc["to"] == "https://alpha.example" and doc["type"] == "outcome"
+
+  @impl true
+  def review(proposal, _context),
+    do: %{"permit" => proposal["from"] == "https://alpha.example"}
+
+  defp search(%{"input" => %{"pool_ref" => pool}}, resources, _context) do
+    {:ok, %{"matching" => pool}, resources}
   end
 end
 ```

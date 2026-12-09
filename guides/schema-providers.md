@@ -7,8 +7,9 @@ A map can also be supplied inline in the capability. [Service DSL](service-dsl.m
 
 ## Define and use a provider
 
-This input accepts a search with one required string field. A local reference
-lets the same schema reuse a definition without resolving a separate file.
+This example adds a nonempty string constraint to the search input and
+publishes it as `capacity.search@1.1`. A local reference lets the schema reuse
+a definition within the same file.
 
 ```elixir
 defmodule Beta.Schemas.Search do
@@ -31,7 +32,7 @@ defmodule Beta.Service do
   identity "https://beta.example", name: "Beta"
 
   capability "capacity.search" do
-    version "1.0"
+    version "1.1"
     interaction :query
     input Beta.Schemas.Search
 
@@ -61,7 +62,7 @@ before admission and output before it commits the result.
 
 The service assigns JSON Schema Draft 2020-12 and an absolute schema ID based on
 the service identity, capability version and direction. In the example the
-input ID is `https://beta.example/schemas/capacity.search/1.0/input.schema.json`.
+input ID is `https://beta.example/schemas/capacity.search/1.1/input.schema.json`.
 Leave `$schema` and `$id` out of a reusable provider so the service can
 supply them. A provider that includes them must use the exact expected values.
 
