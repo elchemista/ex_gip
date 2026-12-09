@@ -1,6 +1,6 @@
 defmodule ExGIP.Interaction do
   @moduledoc false
-  alias ExGIP.{Contract, Governance, Journal, Store, Wire}
+  alias ExGIP.{Contract, Governance, Journal, Request, Store, Wire}
 
   @open ~w(received needs_information awaiting_approval admitted)
   @review ~w(needs_information awaiting_approval alternative declined expired admitted)
@@ -151,6 +151,9 @@ defmodule ExGIP.Interaction do
 
       {:error, _} ->
         record(s, r, raw, seq, "failed", "local_failure")
+
+      _ ->
+        record(s, r, raw, seq, "failed", "invalid_handler_result")
     end
   end
 
@@ -217,6 +220,42 @@ defmodule ExGIP.Interaction do
     else
       false -> {:error, :invalid_peer}
       err -> err
+    end
+  end
+
+  @spec submit(map(), Request.t(), :default_deadline | :explicit_deadline) ::
+          ExGIP.result(Wire.packet())
+  def submit(state, request, mode) do
+    with {:ok, raw} <- encode_submission(request) do
+      submit_body(state, [request.from, request.to, request.id], raw, mode)
+    end
+  end
+
+  defp encode_submission(request) do
+    {:ok, Request.encode(request)}
+  rescue
+    _encoding_failure -> {:error, :invalid_submission}
+  end
+
+  defp submit_body(state, key, raw, mode) do
+    case Store.request(state.store, key) do
+      nil -> send_request(state, raw)
+      :pruned -> {:error, :retired_request}
+      original -> submit_existing(state, original, raw, mode)
+    end
+  end
+
+  defp submit_existing(state, original, raw, mode) do
+    with :ok <- Journal.document(state.limits, raw),
+         {:ok, previous} <- Wire.decode(original),
+         {:ok, current} <- Wire.decode(raw) do
+      current =
+        case mode do
+          :default_deadline -> Map.put(current, "expires_at", previous["expires_at"])
+          :explicit_deadline -> current
+        end
+
+      if current === previous, do: send_request(state, original), else: {:error, :id_conflict}
     end
   end
 

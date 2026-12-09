@@ -1,0 +1,20 @@
+syntax = "proto3";
+
+package ex_gip.transport.v1;
+
+// Exchanges opaque ExGIP packets without changing their signed bytes.
+service Gateway {
+  rpc Exchange (ExchangeRequest) returns (ExchangeReply);
+}
+
+message ExchangeRequest {
+  bytes packet = 1;
+}
+
+message ExchangeReply {
+  oneof result {
+    bool accepted = 1;
+    bytes packet = 2;
+    string rejection = 3;
+  }
+}

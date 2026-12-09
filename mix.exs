@@ -7,23 +7,60 @@ defmodule ExGIP.MixProject do
       version: "0.1.0",
       elixir: "~> 1.18",
       deps: deps(),
-      dialyzer: [plt_add_apps: [:mnesia]],
+      dialyzer: [plt_add_apps: [:mnesia, :mix]],
       test_coverage: [summary: [threshold: 96]],
-      docs: [
-        main: "readme",
-        extras: [
-          "README.md",
-          "guides/mcp.md",
-          "guides/transports.md",
-          "guides/storage.md",
-          "guides/storage-performance.md"
-        ]
-      ]
+      docs: docs()
     ]
   end
 
   def application,
     do: [extra_applications: [:crypto, :logger, :public_key], included_applications: [:mnesia]]
+
+  defp docs do
+    groups = [
+      "Get started": ["README.md", "guides/overview.md"],
+      "Use ExGIP": [
+        "guides/declarative-services.md",
+        "guides/service-dsl.md",
+        "guides/interaction-lifecycle.md",
+        "guides/transports.md",
+        "guides/storage.md",
+        "guides/storage-performance.md"
+      ],
+      "Implement a behaviour": [
+        "guides/custom-transports.md",
+        "guides/store-adapters.md",
+        "guides/governance-adapters.md",
+        "guides/schema-providers.md"
+      ],
+      Integrations: ["guides/integrations.md", "guides/mcp.md"]
+    ]
+
+    [
+      main: "readme",
+      source_url: "https://github.com/elchemista/ex_gip",
+      extras: groups |> Keyword.values() |> List.flatten(),
+      groups_for_extras: groups,
+      groups_for_modules: [
+        "Service and caller API": [
+          ExGIP,
+          ExGIP.Service,
+          ExGIP.Node,
+          ExGIP.Client,
+          ExGIP.Request,
+          ExGIP.Handle,
+          ExGIP.Bundle,
+          ExGIP.Worker
+        ],
+        "Extension behaviours": [
+          ExGIP.Transport,
+          ExGIP.Store,
+          ExGIP.Governance,
+          ExGIP.Schema
+        ]
+      ]
+    ]
+  end
 
   defp deps do
     [
@@ -35,6 +72,7 @@ defmodule ExGIP.MixProject do
       {:websock_adapter, "~> 0.7.2"},
       {:req, "~> 0.7.5"},
       {:websockex, "~> 0.5.2"},
+      {:plug_cowboy, "~> 2.9", only: :test},
       {:stream_data, "~> 1.2", only: :test},
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
       {:dialyxir, "~> 1.4", only: [:dev], runtime: false},

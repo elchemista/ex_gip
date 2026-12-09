@@ -4,7 +4,21 @@ defmodule ExGIP do
   capability catalog, and policy adapter. Carriers use `dispatch/2` at the remote boundary.
   """
   use GenServer
-  alias ExGIP.{Contract, EventRequest, Governance, Interaction, Journal, Retention, Store, Wire}
+
+  alias ExGIP.{
+    Client,
+    Contract,
+    EventRequest,
+    Governance,
+    Handle,
+    Interaction,
+    Journal,
+    Request,
+    Retention,
+    Route,
+    Store,
+    Wire
+  }
 
   @type identity :: String.t()
   @type document :: %{String.t() => term()}
@@ -30,6 +44,51 @@ defmodule ExGIP do
   @spec ingest(gateway(), Wire.packet() | binary()) :: result(document())
   def ingest(server, packet), do: GenServer.call(server, {:ingest, packet})
 
+  @doc """
+  Submits input through a named route. Save the returned handle to sync or retry.
+  Options set an application ID, evidence references or an explicit deadline.
+  With the same ID and input, a repeated submission reuses the saved deadline
+  and exact bytes. Changed content under that ID yields `:id_conflict`.
+  """
+  @spec submit(gateway(), atom(), map(), keyword()) :: Client.result()
+  def submit(server, route, input, options \\ []) do
+    if Keyword.keyword?(options) do
+      options = Keyword.put_new_lazy(options, :id, &Request.new_id/0)
+
+      with {:ok, transport, handle, packet} <- prepare_submit(server, route, input, options) do
+        server |> Client.new(transport) |> Client.deliver(handle, packet)
+      end
+    else
+      {:error, :invalid_submission}
+    end
+  end
+
+  defp prepare_submit(server, route, input, options) do
+    GenServer.call(server, {:submit, route, input, options})
+  catch
+    :exit, {:timeout, _} -> {:error, {:submission_unconfirmed, options[:id]}}
+  end
+
+  @doc "Retrieves the handle for a saved request using its configured route and ID."
+  @spec resume(gateway(), atom(), String.t()) :: result(Handle.t())
+  def resume(server, route, id), do: GenServer.call(server, {:resume, route, id})
+
+  @doc "Retries an interaction through its configured route using the saved proposal."
+  @spec retry(gateway(), Handle.t()) :: Client.result()
+  def retry(server, %Handle{} = handle) do
+    with {:ok, transport, packet} <- GenServer.call(server, {:retry_route, handle}) do
+      server |> Client.new(transport) |> Client.deliver(handle, packet)
+    end
+  end
+
+  @doc "Fetches and verifies newly available observations using the handle's configured route."
+  @spec sync(gateway(), Handle.t(), keyword()) :: Client.progress()
+  def sync(server, %Handle{} = handle, options \\ []) do
+    with {:ok, gateway, transport} <- GenServer.call(server, {:route_transport, handle}) do
+      gateway |> Client.new(transport) |> Client.sync(handle, options)
+    end
+  end
+
   @doc "Persists an outbound request and obtains its locally authorized signed bytes."
   @spec send_request(gateway(), binary()) :: result(Wire.packet())
   def send_request(server, raw), do: GenServer.call(server, {:send_request, raw})
@@ -50,6 +109,10 @@ defmodule ExGIP do
   @spec event_request(gateway(), identity(), String.t(), pos_integer()) :: result(Wire.packet())
   def event_request(server, peer, id, seq),
     do: GenServer.call(server, {:event_request, peer, id, seq})
+
+  @doc "Reads the last verified observation for an outbound handle from the local journal."
+  @spec status(gateway(), Handle.t()) :: result(document() | nil)
+  def status(server, %Handle{} = handle), do: status(server, :outbound, handle.peer, handle.id)
 
   @doc "Reads the local projection. A known outbound request has nil status until its first event."
   @spec status(gateway(), :inbound | :outbound, identity(), String.t()) ::
@@ -114,6 +177,8 @@ defmodule ExGIP do
     clock = Keyword.get(opts, :clock, &DateTime.utc_now/0)
     limits = Journal.configure(Keyword.get(opts, :journal, []))
     retention = Retention.configure(Keyword.get(opts, :retention, []))
+    peers = Keyword.fetch!(opts, :peers)
+    routes = Route.build!(Keyword.get(opts, :routes, []), directory, peers, owner)
 
     state = %{
       schemas: schemas,
@@ -123,7 +188,8 @@ defmodule ExGIP do
       manifest: Enum.find(manifests, &(&1["identity"]["id"] == owner)),
       adapter: adapter,
       context: opts[:context],
-      peers: Keyword.fetch!(opts, :peers),
+      peers: peers,
+      routes: routes,
       secret: Keyword.fetch!(opts, :secret),
       clock: clock,
       limits: limits,
@@ -146,7 +212,6 @@ defmodule ExGIP do
     {:reply, result, state}
   end
 
-  @impl true
   def handle_call(message, _from, state) do
     result = Store.transaction(state.store, fn -> operation(message, state) end)
     {:reply, result, state}
@@ -177,10 +242,70 @@ defmodule ExGIP do
   defp operation({:pending, cursor, limit}, state),
     do: Store.pending(state.store, state.owner, cursor, limit)
 
+  defp operation({:submit, name, input, options}, state) do
+    with {:ok, route} <- fetch_route(state, name),
+         {:ok, request, mode} <- Route.request(route, state.owner, input, state.clock.(), options),
+         {:ok, packet} <- Interaction.submit(state, request, mode) do
+      {:ok, route.transport, %Handle{route: name, peer: route.peer, id: request.id}, packet}
+    end
+  end
+
+  defp operation({:route_transport, handle}, state) do
+    with {:ok, route} <- saved_route(state, handle), do: {:ok, self(), route.transport}
+  end
+
+  defp operation({:retry_route, handle}, state) do
+    with {:ok, route} <- saved_route(state, handle),
+         {:ok, packet} <- Interaction.retry(state, handle.peer, handle.id) do
+      {:ok, route.transport, packet}
+    end
+  end
+
+  defp operation({:resume, name, id}, state) do
+    with {:ok, route} <- fetch_route(state, name),
+         handle = %Handle{route: name, peer: route.peer, id: id},
+         {:ok, _} <- saved_route(state, handle) do
+      {:ok, handle}
+    end
+  end
+
   defp operation(:store_stats, state), do: Store.stats(state.store)
 
   defp operation({:prune, options}, state),
     do: Retention.prune(state.store, state.retention, state.clock.(), options)
+
+  defp fetch_route(state, name) do
+    case Map.fetch(state.routes, name) do
+      {:ok, route} -> {:ok, route}
+      :error -> {:error, :unknown_route}
+    end
+  end
+
+  defp saved_route(_, %Handle{id: id}) when not is_binary(id), do: {:error, :invalid_handle}
+
+  defp saved_route(state, %Handle{peer: peer, id: id} = handle) do
+    with {:ok, route} <- fetch_route(state, Map.get(handle, :route)),
+         true <- route.peer == peer do
+      check_route_binding(state, route, id)
+    else
+      false -> {:error, :route_peer_mismatch}
+      error -> error
+    end
+  end
+
+  defp check_route_binding(state, route, id) do
+    case Store.request(state.store, [state.owner, route.peer, id]) do
+      nil -> {:error, :unknown_request}
+      :pruned -> {:error, :retired_request}
+      original -> match_binding(route, JSON.decode!(original))
+    end
+  end
+
+  defp match_binding(route, %{"capability" => ref, "purpose" => purpose, "relation" => relation}) do
+    if {route.capability, route.purpose, route.relation} == {ref, purpose, relation},
+      do: {:ok, route},
+      else: {:error, :route_binding_changed}
+  end
 
   @impl true
   def handle_info(:prune, state) do

@@ -168,5 +168,34 @@
       "/capability": "allocation.request@1.0"
     },
     "valid": false
+  },
+  {
+    "name": "custom bindings can publish a native URI",
+    "document": "examples/alpha-beta/manifest.json",
+    "schema": "manifest",
+    "set": {
+      "/endpoint/binding": "gip.grpc.v1",
+      "/endpoint/url": "grpcs://beta.example:8443"
+    },
+    "valid": true
+  },
+  {
+    "name": "default detached endpoint still requires HTTPS",
+    "document": "examples/alpha-beta/manifest.json",
+    "schema": "manifest",
+    "set": {
+      "/endpoint/url": "grpcs://beta.example:8443"
+    },
+    "valid": false
+  },
+  {
+    "name": "custom binding endpoints must be absolute URIs",
+    "document": "examples/alpha-beta/manifest.json",
+    "schema": "manifest",
+    "set": {
+      "/endpoint/binding": "gip.grpc.v1",
+      "/endpoint/url": "beta/gip"
+    },
+    "valid": false
   }
 ]

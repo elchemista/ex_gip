@@ -109,6 +109,52 @@ defmodule ExGIP.ClientTest do
     assert {:ok, %{"sequence" => 1}} = Client.sync(c.client, handle)
   end
 
+  test "a custom carrier's connection exit is recoverable after remote acceptance", c do
+    request = proposal("carrier-exited")
+
+    unstable =
+      Client.new(
+        c.alpha,
+        {Scripted,
+         fn bytes ->
+           assert {:ok, :accepted} = ExGIP.dispatch(c.beta, bytes)
+           send(self(), {:before_disconnect, bytes})
+           exit(:connection_closed)
+         end}
+      )
+
+    assert {:error,
+            {:delivery_failed, %Handle{id: "carrier-exited"} = handle,
+             {:transport_exit, :connection_closed}}} =
+             Client.submit(unstable, request)
+
+    assert_received {:before_disconnect, original_bytes}
+
+    recovered =
+      Client.new(
+        c.alpha,
+        {Scripted,
+         fn bytes ->
+           assert bytes == original_bytes
+           ExGIP.dispatch(c.beta, bytes)
+         end}
+      )
+
+    assert {:ok, ^handle} = Client.retry(recovered, handle)
+    assert {:ok, %{"sequence" => 1}} = Client.sync(c.client, handle)
+  end
+
+  test "malformed carrier replies are delivery errors with a recoverable handle", c do
+    broken = Client.new(c.alpha, {Scripted, fn _bytes -> {:ok, %{accepted: true}} end})
+
+    assert {:error,
+            {:delivery_failed, %Handle{id: "bad-reply"} = handle, :unexpected_transport_response}} =
+             Client.submit(broken, proposal("bad-reply"))
+
+    assert {:ok, nil} = Client.status(c.client, handle)
+    assert {:ok, ^handle} = Client.retry(c.client, handle)
+  end
+
   test "valid signed outcomes for another request cannot enter the projection through sync", c do
     {:ok, requested} = Client.submit(c.client, proposal("intended"))
     {:ok, other} = Client.submit(c.client, proposal("different"))

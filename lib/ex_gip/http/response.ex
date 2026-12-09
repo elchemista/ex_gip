@@ -25,17 +25,27 @@ defmodule ExGIP.HTTP.Response do
     document_too_large: 413,
     packet_too_large: 413,
     journal_full: 503,
+    gateway_unavailable: 503,
     unsupported_media_type: 415,
     rejected: 422
   }
 
   @spec dispatch(GenServer.server(), binary()) :: {pos_integer(), binary()}
   def dispatch(gateway, serialized) do
-    case ExGIP.dispatch(gateway, serialized) do
+    case call_gateway(fn -> ExGIP.dispatch(gateway, serialized) end) do
       {:ok, :accepted} -> {202, @accepted}
       {:ok, packet} -> {200, packet}
       {:error, reason} -> error(reason)
     end
+  end
+
+  @spec manifest(GenServer.server()) :: ExGIP.result(map())
+  def manifest(gateway), do: call_gateway(fn -> ExGIP.manifest(gateway) end)
+
+  defp call_gateway(function) do
+    function.()
+  catch
+    :exit, _reason -> {:error, :gateway_unavailable}
   end
 
   @spec error(term()) :: {pos_integer(), binary()}

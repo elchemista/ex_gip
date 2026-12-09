@@ -29,16 +29,13 @@ defmodule ExGIP.Request do
           evidence_refs: [String.t()]
         }
 
+  @doc "Generates a token for a new proposal."
+  @spec new_id() :: String.t()
+  def new_id, do: "req-" <> Base.url_encode64(:crypto.strong_rand_bytes(18), padding: false)
+
   @doc "Builds a request. Supply an explicit ID to associate it with durable application work."
   @spec new(keyword()) :: t()
-  def new(options) do
-    options =
-      Keyword.put_new_lazy(options, :id, fn ->
-        Base.url_encode64(:crypto.strong_rand_bytes(18), padding: false) |> then(&("req-" <> &1))
-      end)
-
-    struct!(__MODULE__, options)
-  end
+  def new(options), do: struct!(__MODULE__, Keyword.put_new_lazy(options, :id, &new_id/0))
 
   @doc "Encodes a UTF-8 request with a UTC deadline at second precision."
   @spec encode(t()) :: binary()

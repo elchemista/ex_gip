@@ -16,8 +16,7 @@
       "properties": {
         "url": {
           "type": "string",
-          "format": "uri",
-          "pattern": "^https://"
+          "format": "uri"
         },
         "binding": {
           "type": "string",
@@ -27,6 +26,24 @@
       "required": [
         "url",
         "binding"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "binding": {
+                "const": "gip.detached.v1"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "url": {
+                "pattern": "^https://"
+              }
+            }
+          }
+        }
       ]
     },
     "governance": {

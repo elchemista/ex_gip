@@ -1,0 +1,119 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  quality:
+    name: Quality, coverage and docs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - uses: erlef/setup-beam@0f75c29430f34bb5af4cce5e3b7f6a8860fca236 # v1
+        id: beam
+        with:
+          elixir-version: '1.20.4'
+          otp-version: '29'
+
+      - name: Fetch dependencies
+        run: mix deps.get
+
+      - name: Check formatting and compile
+        run: |
+          mix format --check-formatted
+          mix compile --warnings-as-errors
+
+      - name: Check code style
+        run: mix credo --strict
+
+      - name: Cache Dialyzer PLTs
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            _build/dev/*.plt
+            ~/.cache/dialyxir/*.plt
+          key: dialyzer-${{ runner.os }}-${{ runner.arch }}-${{ steps.beam.outputs.otp-version }}-${{ steps.beam.outputs.elixir-version }}-${{ hashFiles('mix.lock', 'mix.exs') }}
+
+      - name: Check types
+        run: mix dialyzer
+
+      - name: Run tests and enforce coverage
+        run: mix test --warnings-as-errors --cover
+
+      - name: Generate documentation
+        run: mix docs --warnings-as-errors
+
+      - name: Run HTTP, WebSocket and federation demos
+        run: |
+          mix run examples/declarative.exs
+          mix run examples/declarative.exs --websocket
+          mix run examples/federation.exs
+          mix run examples/http_websocket.exs
+
+      - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        with:
+          version: '0.9.1'
+          python-version: '3.12'
+
+      - name: Run the MCP stdio demo with the Python SDK
+        run: uv run examples/mcp_client.py
+
+  minimum-runtime:
+    name: Elixir 1.18 compatibility
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - uses: erlef/setup-beam@0f75c29430f34bb5af4cce5e3b7f6a8860fca236 # v1
+        with:
+          elixir-version: '1.18.5'
+          otp-version: '27'
+
+      - name: Fetch dependencies and test
+        env:
+          MIX_ENV: test
+        run: |
+          mix deps.get
+          mix test --warnings-as-errors
+
+  integrations:
+    name: ${{ matrix.example }} integration
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - example: gRPC
+            directory: examples/grpc
+          - example: Spectre
+            directory: examples/spectre
+    defaults:
+      run:
+        working-directory: ${{ matrix.directory }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - uses: erlef/setup-beam@0f75c29430f34bb5af4cce5e3b7f6a8860fca236 # v1
+        with:
+          elixir-version: '1.20.4'
+          otp-version: '29'
+
+      - name: Fetch dependencies, test and run the demo
+        run: |
+          mix deps.get
+          mix test --warnings-as-errors
+          mix run demo.exs

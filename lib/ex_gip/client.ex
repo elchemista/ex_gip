@@ -6,7 +6,7 @@ defmodule ExGIP.Client do
   gateway retains the original request body and the last contiguous observation.
   """
 
-  alias ExGIP.{Handle, Request, Wire}
+  alias ExGIP.{Handle, Request, Transport, Wire}
 
   @enforce_keys [:gateway, :transport]
   defstruct [:gateway, :transport]
@@ -118,7 +118,9 @@ defmodule ExGIP.Client do
     end
   end
 
-  defp deliver(client, handle, packet) do
+  @doc false
+  @spec deliver(t(), Handle.t(), Wire.packet()) :: result()
+  def deliver(client, handle, packet) do
     case exchange(client, packet) do
       {:ok, :accepted} -> {:ok, handle}
       {:error, reason} -> {:error, {:delivery_failed, handle, reason}}
@@ -126,6 +128,5 @@ defmodule ExGIP.Client do
     end
   end
 
-  defp exchange(%{transport: {module, options}}, packet),
-    do: module.exchange(Wire.pack(packet), options)
+  defp exchange(%{transport: adapter}, packet), do: Transport.exchange(adapter, Wire.pack(packet))
 end

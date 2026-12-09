@@ -11,11 +11,11 @@ defmodule ExGIP.WebSocket do
   alias ExGIP.HTTP.Response
 
   @impl WebSock
-  @spec init(ExGIP.HTTP.config()) :: {:ok, ExGIP.HTTP.config()}
+  @spec init(ExGIP.Plug.config()) :: {:ok, ExGIP.Plug.config()}
   def init(config), do: {:ok, config}
 
   @impl WebSock
-  @spec handle_in({binary(), keyword()}, ExGIP.HTTP.config()) :: WebSock.handle_result()
+  @spec handle_in({binary(), keyword()}, ExGIP.Plug.config()) :: WebSock.handle_result()
   def handle_in({packet, [opcode: :text]}, config)
       when byte_size(packet) <= config.max_packet_bytes do
     {_status, body} = Response.dispatch(config.gateway, packet)
@@ -29,6 +29,6 @@ defmodule ExGIP.WebSocket do
     do: {:stop, :normal, 1003, config}
 
   @impl WebSock
-  @spec handle_info(term(), ExGIP.HTTP.config()) :: {:ok, ExGIP.HTTP.config()}
+  @spec handle_info(term(), ExGIP.Plug.config()) :: {:ok, ExGIP.Plug.config()}
   def handle_info(_message, config), do: {:ok, config}
 end

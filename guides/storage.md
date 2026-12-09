@@ -66,8 +66,4 @@ The event limit reserves a terminal slot for a receiver whose decision keeps cha
 
 ## Implement a store against another database
 
-Configure it with `store: MyApp.GIPStore` or pass its options in a tuple. Implement the callbacks documented under `ExGIP.Store`. A PostgreSQL adapter can open a domain-scoped connection, run the supplied closure in a local transaction, use one immutable row per request key and index observations by key and sequence. A sorted projection of pending and terminal keys keeps paging and cleanup independent of history size.
-
-The closure uses the same store reference. Every write and read in it belongs to that transaction. Return the closure's result on success and roll back on `{:error, reason}` or exceptions. Keep the next event and the new resource state in that transaction. Adapters using multiple connections must also serialize competing operations for one domain. When a cleanup batch commits, it must either leave the old transcript intact or retain its tombstone with the related traces removed.
-
-Implement the optional `request_count/1` and `review_count/1` callbacks with indexed or maintained counts for fast quota checks. The built-in adapters maintain both counts transactionally. Start with the [behaviour contract](../lib/ex_gip/store.ex) and the [SQLite adapter](../lib/ex_gip/store/sqlite.ex).
+Use `store: MyApp.GIPStore` or pass backend options with `store: {MyApp.GIPStore, options}`. The [store adapter guide](store-adapters.md) explains how to implement `ExGIP.Store`, preserve transaction semantics and test replay protection after retention.
