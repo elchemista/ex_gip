@@ -1,0 +1,14 @@
+{
+  "gip": "0.1",
+  "type": "outcome",
+  "id": "alpha-beta-event-3",
+  "from": "https://beta.example",
+  "to": "https://alpha.example",
+  "relates_to": "alpha-beta-001",
+  "request_digest": "4822c2010ba82e4616640001ef698bc5e3d62edca1b58ebb94a34072f5b55e8c",
+  "sequence": 3,
+  "status": "completed",
+  "output": {
+    "allocation_ref": "alpha-beta-123"
+  }
+}

@@ -1,0 +1,58 @@
+{
+  "gip": "0.1",
+  "identity": {
+    "id": "https://beta.example",
+    "type": "organization",
+    "name": "Domain Beta"
+  },
+  "endpoint": {
+    "url": "https://beta.example/gip",
+    "binding": "gip.detached.v1"
+  },
+  "governance": {
+    "profile": "local",
+    "authority": "local"
+  },
+  "capabilities": [
+    {
+      "id": "capacity.search",
+      "version": "1.0",
+      "description": "List available units",
+      "interaction": "query",
+      "input": "https://beta.example/schemas/capacity.search-1.0-input.json",
+      "output": "https://beta.example/schemas/capacity.search-1.0-output.json",
+      "governance": {
+        "purposes": [
+          "capacity_planning"
+        ],
+        "effects": [],
+        "relation": "resource.partner",
+        "evidence": [],
+        "approval": "none",
+        "idempotency": "required"
+      }
+    },
+    {
+      "id": "allocation.request",
+      "version": "1.0",
+      "description": "Allocate a unit of capacity",
+      "interaction": "request",
+      "input": "https://beta.example/schemas/allocation.request-1.0-input.json",
+      "output": "https://beta.example/schemas/allocation.request-1.0-output.json",
+      "governance": {
+        "purposes": [
+          "capacity_planning"
+        ],
+        "effects": [
+          "capacity.allocated"
+        ],
+        "relation": "resource.partner",
+        "evidence": [
+          "resource.verified"
+        ],
+        "approval": "conditional",
+        "idempotency": "required"
+      }
+    }
+  ]
+}

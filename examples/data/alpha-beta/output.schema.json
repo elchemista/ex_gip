@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://beta.example/schemas/allocation.request-1.0-output.json",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "allocation_ref": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+    }
+  },
+  "required": [
+    "allocation_ref"
+  ]
+}

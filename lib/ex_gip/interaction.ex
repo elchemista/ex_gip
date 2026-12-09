@@ -1,0 +1,315 @@
+defmodule ExGIP.Interaction do
+  @moduledoc false
+  alias ExGIP.{Contract, Governance, Journal, Store, Wire}
+
+  @open ~w(received needs_information awaiting_approval admitted)
+  @review ~w(needs_information awaiting_approval alternative declined expired admitted)
+
+  @spec dispatch(map(), binary()) :: ExGIP.Transport.response()
+  def dispatch(state, serialized) do
+    with {:ok, packet} <- unpack(state, serialized),
+         {:ok, doc} <- verify(state, packet) do
+      dispatch_document(state, doc, packet.body)
+    end
+  end
+
+  defp dispatch_document(state, %{"type" => "request"} = doc, raw) do
+    with {:ok, _local_observation} <- receive_request(state, doc, raw), do: {:ok, :accepted}
+  end
+
+  defp dispatch_document(state, %{"type" => "event_request"} = doc, _raw),
+    do: ExGIP.EventRequest.fetch(state, doc)
+
+  defp dispatch_document(_, _, _), do: {:error, :unknown_type}
+
+  @spec ingest(map(), Wire.packet() | binary()) :: ExGIP.result(ExGIP.document())
+  def ingest(s, serialized) when is_binary(serialized) do
+    with {:ok, packet} <- unpack(s, serialized), do: ingest(s, packet)
+  end
+
+  def ingest(s, packet) do
+    with {:ok, doc} <- verify(s, packet) do
+      case doc["type"] do
+        "request" -> receive_request(s, doc, packet.body)
+        "outcome" -> receive_outcome(s, doc, packet.body)
+        _ -> {:error, :unknown_type}
+      end
+    end
+  end
+
+  defp unpack(state, bytes) do
+    with :ok <- Journal.packet(state.limits, bytes), do: Wire.unpack(bytes)
+  end
+
+  defp verify(state, %{body: raw} = packet) when is_binary(raw) do
+    with :ok <- Journal.document(state.limits, raw),
+         do: Wire.verify(packet, state.owner, state.peers)
+  end
+
+  defp verify(_, _), do: {:error, :invalid_packet}
+
+  defp receive_request(s, r, raw) do
+    key = key(r)
+
+    with :ok <- Contract.validate(s.schemas, Contract.core("request"), r),
+         {:ok, binding} <- bind_request(s, key, raw) do
+      case binding do
+        :new -> record(s, r, raw, 1, "received")
+        :existing -> {:ok, JSON.decode!(Store.latest(s.store, key))}
+      end
+    end
+  end
+
+  defp bind_request(s, key, raw) do
+    case Store.request(s.store, key) do
+      nil ->
+        with :ok <- Journal.remember(s.store, s.limits, key, raw), do: {:ok, :new}
+
+      :pruned ->
+        {:error, :retired_request}
+
+      ^raw ->
+        {:ok, :existing}
+
+      _ ->
+        {:error, :id_conflict}
+    end
+  end
+
+  @spec status(map(), [String.t()]) :: ExGIP.result(ExGIP.document() | nil)
+  def status(s, key) do
+    case Store.latest(s.store, key) do
+      nil ->
+        case Store.request(s.store, key) do
+          :pruned -> {:error, :retired_request}
+          nil -> {:error, :unknown_request}
+          _ -> {:ok, nil}
+        end
+
+      raw ->
+        {:ok, JSON.decode!(raw)}
+    end
+  end
+
+  @spec advance(map(), ExGIP.identity(), String.t()) :: ExGIP.result(ExGIP.document())
+  def advance(state, sender, id) do
+    key = [sender, state.owner, id]
+
+    case Store.request(state.store, key) do
+      nil ->
+        {:error, :unknown_request}
+
+      :pruned ->
+        {:error, :retired_request}
+
+      raw ->
+        previous = state.store |> Store.latest(key) |> JSON.decode!()
+        advance_open(state, raw, previous)
+    end
+  end
+
+  defp advance_open(state, raw, %{"status" => previous_status} = previous)
+       when previous_status in @open do
+    request = JSON.decode!(raw)
+    {status, reason} = Governance.evaluate(state, request, raw)
+    sequence = previous["sequence"] + 1
+
+    cond do
+      status == "admitted" and previous_status == "admitted" ->
+        execute(state, request, raw, sequence)
+
+      status == previous_status and reason == previous["reason"] ->
+        {:ok, previous}
+
+      status in @open and sequence >= state.limits.max_events ->
+        record(state, request, raw, sequence, "declined", "history_limit")
+
+      true ->
+        record(state, request, raw, sequence, status, reason)
+    end
+  end
+
+  defp advance_open(_, _, previous), do: {:ok, previous}
+
+  defp execute(s, r, raw, seq) do
+    resources = s.store |> Store.resources() |> JSON.decode!()
+
+    cap = s.caps[r["capability"]]
+
+    case s.adapter.execute(r, resources, s.context) do
+      {:ok, output, next} when is_map(next) ->
+        cond do
+          not is_map(output) or Contract.validate(s.schemas, cap["output"], output) != :ok ->
+            record(s, r, raw, seq, "failed", "invalid_output")
+
+          cap["governance"]["effects"] == [] and resources !== next ->
+            record(s, r, raw, seq, "failed", "undeclared_effect")
+
+          true ->
+            commit_output(s, r, raw, seq, output, resources, next)
+        end
+
+      {:error, _} ->
+        record(s, r, raw, seq, "failed", "local_failure")
+    end
+  end
+
+  defp commit_output(s, r, raw, seq, output, resources, next) do
+    case record(s, r, raw, seq, "completed", nil, output) do
+      {:ok, _} = success ->
+        if resources !== next, do: Store.put_resources(s.store, JSON.encode!(next))
+        success
+
+      {:error, :document_too_large} ->
+        record(s, r, raw, seq, "failed", "output_too_large")
+
+      error ->
+        error
+    end
+  end
+
+  defp record(s, r, raw, seq, status, reason \\ nil, output \\ nil) do
+    digest = Wire.digest(raw)
+
+    event = %{
+      "gip" => "0.1",
+      "type" => "outcome",
+      "id" => "#{digest}.#{seq}",
+      "from" => s.owner,
+      "to" => r["from"],
+      "relates_to" => r["id"],
+      "request_digest" => digest,
+      "sequence" => seq,
+      "status" => status
+    }
+
+    event = if reason, do: Map.put(event, "reason", reason), else: event
+    event = if output, do: Map.put(event, "output", output), else: event
+
+    bytes = JSON.encode!(event)
+
+    with :ok <- Journal.document(s.limits, bytes),
+         :ok <- Contract.validate(s.schemas, Contract.core("outcome"), event) do
+      append(s, key(r), event, bytes)
+    end
+  end
+
+  @spec send_event(map(), ExGIP.identity(), String.t(), pos_integer()) ::
+          ExGIP.result(Wire.packet())
+  def send_event(s, peer, id, seq) do
+    case Store.event(s.store, [peer, s.owner, id], seq) do
+      nil -> {:error, :unknown_event}
+      raw -> disclose(s, JSON.decode!(raw), raw)
+    end
+  end
+
+  @spec send_request(map(), binary()) :: ExGIP.result(Wire.packet())
+  def send_request(s, raw) do
+    with :ok <- Journal.document(s.limits, raw),
+         {:ok, r} <- Wire.decode(raw),
+         :ok <- Contract.validate(s.schemas, Contract.core("request"), r),
+         true <- r["from"] == s.owner and r["to"] != s.owner and Map.has_key?(s.peers, r["to"]),
+         {:ok, cap} <- lookup(s, r),
+         :ok <- Contract.validate(s.schemas, cap["input"], r["input"]),
+         {:ok, packet} <- disclose(s, r, raw),
+         {:ok, _binding} <- bind_request(s, key(r), raw) do
+      {:ok, packet}
+    else
+      false -> {:error, :invalid_peer}
+      err -> err
+    end
+  end
+
+  @spec retry(map(), ExGIP.identity(), String.t()) :: ExGIP.result(Wire.packet())
+  def retry(s, peer, id) do
+    case Store.request(s.store, [s.owner, peer, id]) do
+      nil -> {:error, :unknown_request}
+      :pruned -> {:error, :retired_request}
+      raw -> send_request(s, raw)
+    end
+  end
+
+  @spec disclose(map(), ExGIP.document(), binary()) ::
+          {:ok, Wire.packet()} | {:error, :disclosure_denied}
+  def disclose(s, doc, raw) do
+    if s.adapter.disclose?(doc, s.context) === true do
+      {:ok, Wire.sign(raw, s.secret)}
+    else
+      {:error, :disclosure_denied}
+    end
+  end
+
+  defp key(r), do: [r["from"], r["to"], r["id"]]
+
+  defp lookup(s, r) do
+    case get_in(s.directory, [r["to"], r["capability"]]) do
+      nil -> {:error, :unknown_capability}
+      cap -> {:ok, cap}
+    end
+  end
+
+  defp receive_outcome(s, e, raw) do
+    key = [s.owner, e["from"], e["relates_to"]]
+
+    with :ok <- Contract.validate(s.schemas, Contract.core("outcome"), e),
+         request when is_binary(request) <- Store.request(s.store, key),
+         true <- Wire.digest(request) == e["request_digest"],
+         :ok <- check_output(s, JSON.decode!(request), e) do
+      case Store.event(s.store, key, e["sequence"]) do
+        ^raw -> {:ok, e}
+        nil -> append_next(s, key, e, raw)
+        _ -> {:error, :event_conflict}
+      end
+    else
+      nil -> {:error, :unknown_request}
+      :pruned -> {:error, :retired_request}
+      false -> {:error, :wrong_digest}
+      err -> err
+    end
+  end
+
+  defp check_output(s, r, %{"status" => "completed", "output" => out}) do
+    with {:ok, cap} <- lookup(s, r), do: Contract.validate(s.schemas, cap["output"], out)
+  end
+
+  defp check_output(_, _, _), do: :ok
+
+  defp append_next(s, key, e, raw) do
+    prev =
+      case Store.latest(s.store, key) do
+        nil -> %{"sequence" => 0}
+        bytes -> JSON.decode!(bytes)
+      end
+
+    cond do
+      e["sequence"] > s.limits.max_events ->
+        {:error, :history_limit}
+
+      e["sequence"] != prev["sequence"] + 1 ->
+        {:error, :sequence_gap}
+
+      Store.event_id?(s.store, key, e["id"]) ->
+        {:error, :event_conflict}
+
+      !transition?(prev["status"], e["status"]) ->
+        {:error, :invalid_transition}
+
+      true ->
+        append(s, key, e, raw)
+    end
+  end
+
+  defp append(state, key, event, raw) do
+    observed_at = state.clock.() |> DateTime.to_unix()
+    :ok = Store.append(state.store, key, event, raw, observed_at)
+    {:ok, event}
+  end
+
+  defp transition?(nil, next), do: next == "received"
+
+  defp transition?("admitted", next),
+    do: next in @review or next in ~w(completed failed uncertain)
+
+  defp transition?("uncertain", next), do: next in ~w(completed failed)
+  defp transition?(prev, next), do: prev in @open and next in @review
+end

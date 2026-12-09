@@ -1,0 +1,172 @@
+[
+  {
+    "name": "valid manifest",
+    "document": "examples/alpha-beta/manifest.json",
+    "schema": "manifest",
+    "set": {},
+    "valid": true
+  },
+  {
+    "name": "valid request",
+    "document": "examples/alpha-beta/request.json",
+    "schema": "request",
+    "set": {},
+    "valid": true
+  },
+  {
+    "name": "valid relation",
+    "document": "examples/alpha-beta/relation.json",
+    "schema": "relation",
+    "set": {},
+    "valid": true
+  },
+  {
+    "name": "valid evidence",
+    "document": "examples/alpha-beta/evidence.json",
+    "schema": "evidence",
+    "set": {},
+    "valid": true
+  },
+  {
+    "name": "valid outcome",
+    "document": "examples/alpha-beta/outcome.json",
+    "schema": "outcome",
+    "set": {},
+    "valid": true
+  },
+  {
+    "name": "reject unsupported core version",
+    "document": "examples/alpha-beta/request.json",
+    "schema": "request",
+    "set": {
+      "/gip": "0.2"
+    },
+    "valid": false
+  },
+  {
+    "name": "reject foreign mandate",
+    "document": "examples/alpha-beta/request.json",
+    "schema": "request",
+    "set": {
+      "/mandate": "execute"
+    },
+    "valid": false
+  },
+  {
+    "name": "bind every request to a generation",
+    "document": "examples/alpha-beta/request.json",
+    "schema": "request",
+    "set": {
+      "/relation/generation": 0
+    },
+    "valid": false
+  },
+  {
+    "name": "reject unknown outcome state",
+    "document": "examples/alpha-beta/outcome.json",
+    "schema": "outcome",
+    "set": {
+      "/status": "maybe"
+    },
+    "valid": false
+  },
+  {
+    "name": "prevent premature output disclosure",
+    "document": "examples/alpha-beta/outcome.json",
+    "schema": "outcome",
+    "set": {
+      "/status": "received"
+    },
+    "valid": false
+  },
+  {
+    "name": "require a canonical sender",
+    "document": "examples/alpha-beta/request.json",
+    "schema": "request",
+    "set": {
+      "/from": "relative"
+    },
+    "valid": false
+  },
+  {
+    "name": "reject invalid calendar date",
+    "document": "examples/alpha-beta/request.json",
+    "schema": "request",
+    "set": {
+      "/expires_at": "2030-02-31T12:00:00Z"
+    },
+    "valid": false
+  },
+  {
+    "name": "queries cannot declare effects",
+    "document": "examples/alpha-beta/manifest.json",
+    "schema": "manifest",
+    "set": {
+      "/capabilities/0/governance/effects": [
+        "state.changed"
+      ]
+    },
+    "valid": false
+  },
+  {
+    "name": "require local authority",
+    "document": "examples/alpha-beta/manifest.json",
+    "schema": "manifest",
+    "set": {
+      "/governance/authority": "remote"
+    },
+    "valid": false
+  },
+  {
+    "name": "reject duplicate relation parties",
+    "document": "examples/alpha-beta/relation.json",
+    "schema": "relation",
+    "set": {
+      "/parties/1": "https://alpha.example"
+    },
+    "valid": false
+  },
+  {
+    "name": "reject invalid evidence digest",
+    "document": "examples/alpha-beta/evidence.json",
+    "schema": "evidence",
+    "set": {
+      "/content_digest": "bad"
+    },
+    "valid": false
+  },
+  {
+    "name": "valid signed retrieval body",
+    "document": "examples/alpha-beta/event-request.json",
+    "schema": "event-request",
+    "set": {},
+    "valid": true
+  },
+  {
+    "name": "retrieval sequence must be positive",
+    "document": "examples/alpha-beta/event-request.json",
+    "schema": "event-request",
+    "set": {
+      "/sequence": 0
+    },
+    "valid": false
+  },
+  {
+    "name": "retrieval deadline must be a real timestamp",
+    "document": "examples/alpha-beta/event-request.json",
+    "schema": "event-request",
+    "set": {
+      "/expires_at": "2030-02-31T12:00:00Z"
+    },
+    "valid": false
+  },
+  {
+    "name": "reject retrieval field injection",
+    "document": "examples/alpha-beta/event-request.json",
+    "schema": "event-request",
+    "set": {
+      "/capability": "allocation.request@1.0"
+    },
+    "valid": false
+  }
+]

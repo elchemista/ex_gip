@@ -1,0 +1,117 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.gip.example/0.1/outcome.schema.json",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "gip": {
+      "const": "0.1"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+    },
+    "from": {
+      "type": "string",
+      "format": "uri",
+      "pattern": "^https://[a-z0-9]+([.-][a-z0-9]+)*(?![\\s\\S])"
+    },
+    "to": {
+      "type": "string",
+      "format": "uri",
+      "pattern": "^https://[a-z0-9]+([.-][a-z0-9]+)*(?![\\s\\S])"
+    },
+    "type": {
+      "const": "outcome"
+    },
+    "relates_to": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+    },
+    "request_digest": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+    },
+    "sequence": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "status": {
+      "enum": [
+        "received",
+        "needs_information",
+        "awaiting_approval",
+        "alternative",
+        "admitted",
+        "declined",
+        "expired",
+        "completed",
+        "failed",
+        "uncertain"
+      ]
+    },
+    "output": {
+      "type": "object"
+    },
+    "reason": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+    }
+  },
+  "required": [
+    "gip",
+    "id",
+    "from",
+    "to",
+    "type",
+    "relates_to",
+    "request_digest",
+    "sequence",
+    "status"
+  ],
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "status": {
+            "const": "completed"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "output"
+        ]
+      },
+      "else": {
+        "not": {
+          "required": [
+            "output"
+          ]
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "status": {
+            "enum": [
+              "needs_information",
+              "alternative",
+              "declined",
+              "failed",
+              "uncertain",
+              "expired"
+            ]
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "reason"
+        ]
+      }
+    }
+  ]
+}

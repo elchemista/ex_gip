@@ -1,0 +1,10 @@
+{
+  "id": "beta-gamma-partners",
+  "generation": 3,
+  "kind": "resource.partner",
+  "parties": [
+    "https://beta.example",
+    "https://gamma.example"
+  ],
+  "state": "active"
+}

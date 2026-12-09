@@ -1,0 +1,236 @@
+[
+  {
+    "name": "execute once across identical deliveries",
+    "steps": [
+      "receive",
+      "advance",
+      "advance",
+      "receive",
+      "advance"
+    ],
+    "expect": [
+      "received",
+      "admitted",
+      "completed",
+      "completed",
+      "completed"
+    ]
+  },
+  {
+    "name": "revoke between admission and execution",
+    "steps": [
+      "receive",
+      "advance",
+      "close",
+      "advance"
+    ],
+    "expect": [
+      "received",
+      "admitted",
+      "ok",
+      "declined:inactive_relation"
+    ]
+  },
+  {
+    "name": "generation advances before execution",
+    "steps": [
+      "receive",
+      "advance",
+      "close",
+      "reopen",
+      "advance"
+    ],
+    "expect": [
+      "received",
+      "admitted",
+      "ok",
+      "ok",
+      "declined:inactive_relation"
+    ]
+  },
+  {
+    "name": "deadline is exclusive",
+    "steps": [
+      "receive",
+      "advance",
+      "deadline",
+      "advance"
+    ],
+    "expect": [
+      "received",
+      "admitted",
+      "ok",
+      "expired:deadline_passed"
+    ]
+  },
+  {
+    "name": "a local refusal dominates published conditions",
+    "steps": [
+      "receive",
+      "deny",
+      "advance"
+    ],
+    "expect": [
+      "received",
+      "ok",
+      "declined:local_denial"
+    ]
+  },
+  {
+    "name": "a reference must resolve to verified evidence",
+    "steps": [
+      "receive",
+      "unverify",
+      "advance",
+      "approve",
+      "advance",
+      "advance"
+    ],
+    "expect": [
+      "received",
+      "ok",
+      "needs_information:missing_evidence",
+      "ok",
+      "admitted",
+      "completed"
+    ]
+  },
+  {
+    "name": "wait for a local approval",
+    "steps": [
+      "receive",
+      "wait",
+      "advance",
+      "approve",
+      "advance",
+      "advance"
+    ],
+    "expect": [
+      "received",
+      "ok",
+      "awaiting_approval",
+      "ok",
+      "admitted",
+      "completed"
+    ]
+  },
+  {
+    "name": "changing the body conflicts with a journaled ID",
+    "steps": [
+      "receive",
+      "conflict"
+    ],
+    "expect": [
+      "received",
+      "error:id_conflict"
+    ]
+  },
+  {
+    "name": "payload contract precedes admission",
+    "patch": {
+      "input": {
+        "bad": 1
+      }
+    },
+    "steps": [
+      "receive",
+      "advance"
+    ],
+    "expect": [
+      "received",
+      "declined:invalid_input"
+    ]
+  },
+  {
+    "name": "purpose must be advertised",
+    "patch": {
+      "purpose": "other"
+    },
+    "steps": [
+      "receive",
+      "advance"
+    ],
+    "expect": [
+      "received",
+      "declined:purpose_mismatch"
+    ]
+  },
+  {
+    "name": "wrong recipient never enters the inbox",
+    "patch": {
+      "to": "https://gamma.example"
+    },
+    "steps": [
+      "receive"
+    ],
+    "expect": [
+      "error:unauthenticated_or_misaddressed"
+    ]
+  },
+  {
+    "name": "an altered signature never enters the inbox",
+    "steps": [
+      "tamper"
+    ],
+    "expect": [
+      "error:unauthenticated_or_misaddressed"
+    ]
+  },
+  {
+    "name": "foreign executable authority is rejected",
+    "patch": {
+      "grant": true
+    },
+    "steps": [
+      "receive"
+    ],
+    "expect": [
+      "error:invalid_contract"
+    ]
+  },
+  {
+    "name": "a closed episode requires a new generation",
+    "steps": [
+      "receive",
+      "close",
+      "stale_confirm",
+      "advance"
+    ],
+    "expect": [
+      "received",
+      "ok",
+      "error:invalid_relation_change",
+      "declined:inactive_relation"
+    ]
+  },
+  {
+    "name": "alternative terminates the current request",
+    "steps": [
+      "receive",
+      "alternative",
+      "advance",
+      "advance"
+    ],
+    "expect": [
+      "received",
+      "ok",
+      "alternative:alternative_available",
+      "alternative:alternative_available"
+    ]
+  },
+  {
+    "name": "approval withdrawal blocks execution",
+    "steps": [
+      "receive",
+      "advance",
+      "deny_approval",
+      "advance"
+    ],
+    "expect": [
+      "received",
+      "admitted",
+      "ok",
+      "declined:approval_denied"
+    ]
+  }
+]

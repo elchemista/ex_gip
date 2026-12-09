@@ -1,0 +1,8 @@
+{
+  "id": "attestation-482",
+  "issuer": "https://beta.example",
+  "kind": "resource.verified",
+  "subject_ref": "beta-gamma-821",
+  "content_digest": "48d9489bd6dfc146e7287fb6fb5c0469a0dfd7b788dcba13e8f0a48dbec4eb42",
+  "expires_at": "2030-06-01T12:00:00Z"
+}

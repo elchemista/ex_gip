@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.gip.example/0.1/identity.schema.json",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "id": {
+      "type": "string",
+      "format": "uri",
+      "pattern": "^https://[a-z0-9]+([.-][a-z0-9]+)*(?![\\s\\S])"
+    },
+    "type": {
+      "enum": [
+        "organization",
+        "service",
+        "person",
+        "agent",
+        "device"
+      ]
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1
+    }
+  },
+  "required": [
+    "id",
+    "type",
+    "name"
+  ]
+}

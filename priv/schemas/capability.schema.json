@@ -1,0 +1,122 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.gip.example/0.1/capability.schema.json",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^[0-9]+[.][0-9]+(?![\\s\\S])"
+    },
+    "description": {
+      "type": "string",
+      "minLength": 1
+    },
+    "interaction": {
+      "enum": [
+        "query",
+        "request"
+      ]
+    },
+    "input": {
+      "type": "string",
+      "format": "uri",
+      "pattern": "^https://"
+    },
+    "output": {
+      "type": "string",
+      "format": "uri",
+      "pattern": "^https://"
+    },
+    "governance": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "purposes": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "effects": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+          },
+          "minItems": 0,
+          "uniqueItems": true
+        },
+        "relation": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+        },
+        "evidence": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+          },
+          "minItems": 0,
+          "uniqueItems": true
+        },
+        "approval": {
+          "enum": [
+            "none",
+            "conditional",
+            "required"
+          ]
+        },
+        "idempotency": {
+          "const": "required"
+        }
+      },
+      "required": [
+        "purposes",
+        "effects",
+        "relation",
+        "evidence",
+        "approval",
+        "idempotency"
+      ]
+    }
+  },
+  "required": [
+    "id",
+    "version",
+    "description",
+    "interaction",
+    "input",
+    "output",
+    "governance"
+  ],
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "interaction": {
+            "const": "query"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "governance": {
+            "properties": {
+              "effects": {
+                "maxItems": 0
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,268 @@
+defmodule ExGIP.ClientTest do
+  use ExUnit.Case, async: true
+  use ExUnitProperties
+
+  alias ExGIP.{Client, Example, Handle, Request, Transport, Wire}
+
+  @edge "alpha-beta"
+  @alpha "https://alpha.example"
+  @beta "https://beta.example"
+  @gamma "https://gamma.example"
+  @moduletag tmp_dir: System.pid()
+
+  defmodule Scripted do
+    @behaviour Transport
+
+    @impl true
+    def exchange(bytes, handler), do: handler.(bytes)
+  end
+
+  defmodule AutomaticReview do
+    @behaviour ExGIP.Governance
+
+    @impl true
+    def disclose?(doc, context), do: Example.disclose?(doc, context)
+
+    @impl true
+    def review(_doc, %{decision: decision}), do: Agent.get(decision, & &1)
+
+    @impl true
+    def execute(request, resources, context), do: Example.execute(request, resources, context)
+  end
+
+  setup %{tmp_dir: directory} do
+    keys = Example.keys()
+
+    alpha = start_supervised!({ExGIP, Example.options(@alpha, keys, directory)}, id: @alpha)
+    beta_options = Example.options(@beta, keys, directory)
+    beta = start_supervised!({ExGIP, beta_options}, id: @beta)
+
+    :ok = ExGIP.put_relation(beta, Example.doc(@edge, "relation"))
+
+    %{
+      beta: beta,
+      alpha: alpha,
+      beta_options: beta_options,
+      keys: keys,
+      client: local(alpha, beta)
+    }
+  end
+
+  defp local(sender, recipient), do: Client.new(sender, {Transport.Local, recipient})
+
+  defp proposal(id) do
+    Request.new(
+      id: id,
+      from: @alpha,
+      to: @beta,
+      capability: "allocation.request@1.0",
+      relation: %{"id" => "alpha-beta-partners", "generation" => 3},
+      purpose: "capacity_planning",
+      expires_at: ~U[2030-01-01 00:00:00Z],
+      input: %{"unit_ref" => id},
+      evidence_refs: ["attestation-482"]
+    )
+  end
+
+  defp review(beta, proposal) do
+    facts = Example.facts(@edge)
+    [evidence] = facts["evidence"]
+    evidence = Map.put(evidence, "subject_ref", proposal.input["unit_ref"])
+    ExGIP.put_review(beta, Request.encode(proposal), %{facts | "evidence" => [evidence]})
+  end
+
+  test "lazily synchronizes signed events and stops at terminal state", c do
+    request = proposal("ordered")
+    assert :ok = review(c.beta, request)
+    assert {:ok, handle} = Client.submit(c.client, request)
+    assert {:ok, nil} = Client.status(c.client, handle)
+    assert {:ok, %{"status" => "received"}} = Client.sync(c.client, handle)
+    assert {:ok, %{"status" => "admitted"}} = ExGIP.advance(c.beta, @alpha, handle.id)
+    assert {:ok, %{"status" => "completed"}} = ExGIP.advance(c.beta, @alpha, handle.id)
+    stream = Client.observations(c.client, handle)
+    assert [%{"sequence" => 2}] = Enum.map(Enum.take(stream, 1), fn {:ok, event} -> event end)
+
+    assert {:ok, %{"status" => "completed", "sequence" => 3}} =
+             Client.sync(c.client, handle, limit: 1)
+
+    assert Enum.to_list(Client.observations(c.client, handle)) == []
+  end
+
+  test "missing transport acknowledgment preserves a retry handle and reuses the saved bytes",
+       c do
+    request = proposal("lost-ack")
+
+    flaky =
+      Client.new(
+        c.alpha,
+        {Scripted,
+         fn bytes ->
+           assert {:ok, :accepted} = ExGIP.dispatch(c.beta, bytes)
+           {:error, :interrupted}
+         end}
+      )
+
+    assert {:error, {:delivery_failed, %Handle{id: "lost-ack"} = handle, :interrupted}} =
+             Client.submit(flaky, request)
+
+    assert {:ok, ^handle} = Client.retry(c.client, handle)
+    assert {:ok, %{"sequence" => 1}} = Client.sync(c.client, handle)
+  end
+
+  test "valid signed outcomes for another request cannot enter the projection through sync", c do
+    {:ok, requested} = Client.submit(c.client, proposal("intended"))
+    {:ok, other} = Client.submit(c.client, proposal("different"))
+    {:ok, packet} = ExGIP.send_event(c.beta, @alpha, other.id, 1)
+    wrong = Client.new(c.alpha, {Scripted, fn _ -> {:ok, Wire.pack(packet)} end})
+
+    assert {:error, :unexpected_transport_response} = Client.sync(wrong, requested)
+    assert {:ok, nil} = Client.status(wrong, requested)
+    assert {:ok, nil} = Client.status(wrong, other)
+  end
+
+  test "event retrieval binds subject, expiry and digest and hides unavailable outcomes", c do
+    request = proposal("scope")
+    {:ok, handle} = Client.submit(c.client, request)
+    {:ok, query} = ExGIP.event_request(c.alpha, @beta, handle.id, 1)
+    document = JSON.decode!(query.body)
+    assert {:ok, signed_outcome} = ExGIP.dispatch(c.beta, Wire.pack(query))
+    assert {:ok, _} = Wire.unpack(signed_outcome)
+
+    for changes <- [
+          %{"from" => @gamma},
+          %{"request_digest" => String.duplicate("0", 64)},
+          %{"expires_at" => "2029-01-01T00:00:00Z"},
+          %{"expires_at" => "2030-01-01T00:00:00Z"},
+          %{"sequence" => 2}
+        ] do
+      body = Map.merge(document, changes)
+      secret = elem(c.keys[body["from"]], 1)
+      packed = body |> JSON.encode!() |> Wire.sign(secret) |> Wire.pack()
+      assert {:error, :unknown_event} == ExGIP.dispatch(c.beta, packed)
+    end
+  end
+
+  test "a repeated submit never leaks a previously recorded outcome", c do
+    request = proposal("secret")
+    assert :ok = review(c.beta, request)
+    {:ok, handle} = Client.submit(c.client, request)
+    {:ok, _} = ExGIP.advance(c.beta, @alpha, handle.id)
+    {:ok, _} = ExGIP.advance(c.beta, @alpha, handle.id)
+
+    :ok = stop_supervised(@beta)
+
+    beta =
+      start_supervised!({ExGIP, Keyword.put(c.beta_options, :context, %{peers: []})}, id: @beta)
+
+    {:ok, retry} = ExGIP.retry(c.alpha, @beta, handle.id)
+
+    assert {:ok, :accepted} = ExGIP.dispatch(beta, Wire.pack(retry))
+    assert {:error, :disclosure_denied} = Client.sync(local(c.alpha, beta), handle)
+  end
+
+  test "durable inbox pagination and local worker apply live policy with a stored override", c do
+    :ok = stop_supervised(@beta)
+    decision = start_supervised!({Agent, fn -> Example.facts(@edge) end})
+
+    options =
+      Keyword.merge(c.beta_options,
+        adapter: AutomaticReview,
+        context: %{peers: [@alpha], decision: decision}
+      )
+
+    beta = start_supervised!({ExGIP, options}, id: @beta)
+    :ok = ExGIP.put_relation(beta, Example.doc(@edge, "relation"))
+    worker = start_supervised!({ExGIP.Worker, gateway: beta, interval: 60_000, batch_size: 1})
+    client = local(c.alpha, beta)
+    a = proposal("a")
+    b = proposal("b")
+
+    {:ok, first} = Client.submit(client, a)
+    {:ok, second} = Client.submit(client, b)
+    assert [%Handle{peer: @alpha, id: "a"} = cursor] = ExGIP.pending(beta, limit: 1)
+    assert [%Handle{peer: @alpha, id: "b"}] = ExGIP.pending(beta, after: cursor, limit: 1)
+
+    tick(worker, 2)
+    assert {:ok, %{"status" => "admitted"}} = Client.sync(client, first)
+    assert {:ok, %{"status" => "admitted"}} = Client.sync(client, second)
+
+    :ok = ExGIP.put_review(beta, Request.encode(a), %{"permit" => false})
+    tick(worker, 3)
+    assert {:ok, %{"status" => "declined"}} = Client.sync(client, first)
+    assert {:ok, %{"status" => "completed"}} = Client.sync(client, second)
+    assert [] == ExGIP.pending(beta)
+  end
+
+  defp tick(worker, count) do
+    for _ <- 1..count, do: send(worker, :tick)
+    :sys.get_state(worker)
+  end
+
+  test "request generates unique IDs and renders nonzero offsets in UTC" do
+    opts = proposal("fixed") |> Map.from_struct() |> Map.delete(:id) |> Enum.to_list()
+    first = Request.new(opts)
+    second = Request.new(opts)
+    refute first.id == second.id
+
+    offset_time = %{~U[2030-01-01 03:00:00Z] | utc_offset: 10_800}
+    doc = %{first | expires_at: offset_time} |> Request.encode() |> JSON.decode!()
+    assert doc["expires_at"] == "2030-01-01T00:00:00Z"
+  end
+
+  test "local transport reports a stopped recipient and retains the caller handle", c do
+    :ok = stop_supervised(@beta)
+
+    assert {:error, {:delivery_failed, %Handle{id: "offline"}, {:gateway_unavailable, _}}} =
+             Client.submit(c.client, proposal("offline"))
+  end
+
+  test "invalid optional review fails closed and cannot be persisted", c do
+    :ok = stop_supervised(@beta)
+
+    decision =
+      start_supervised!({Agent, fn -> %{"permit" => true, "evidence" => "unverified"} end})
+
+    options =
+      Keyword.merge(c.beta_options,
+        adapter: AutomaticReview,
+        context: %{peers: [@alpha], decision: decision}
+      )
+
+    beta = start_supervised!({ExGIP, options}, id: @beta)
+
+    request = proposal("invalid-policy")
+    raw = Request.encode(request)
+    assert {:error, :invalid_review} = ExGIP.put_review(beta, raw, %{"permit" => "true"})
+    assert {:error, :invalid_review} = ExGIP.put_review(beta, raw, %{"approval" => "foreign"})
+    assert {:ok, handle} = Client.submit(local(c.alpha, beta), request)
+
+    assert {:ok, %{"status" => "declined", "reason" => "local_denial"}} =
+             ExGIP.advance(beta, @alpha, handle.id)
+  end
+
+  property "arbitrary mixtures of network replays, sync, and repeated advances preserve one effect",
+           c do
+    check all(
+            schedule <- list_of(member_of([:retry, :sync, :advance]), max_length: 25),
+            max_runs: 50
+          ) do
+      id = "trace-" <> Base.encode16(:crypto.strong_rand_bytes(8), case: :lower)
+      request = proposal(id)
+      :ok = review(c.beta, request)
+      {:ok, handle} = Client.submit(c.client, request)
+
+      Enum.each(schedule, fn
+        :retry -> assert {:ok, ^handle} = Client.retry(c.client, handle)
+        :sync -> assert {:ok, _} = Client.sync(c.client, handle)
+        :advance -> assert {:ok, _} = ExGIP.advance(c.beta, @alpha, id)
+      end)
+
+      for _ <- 1..2, do: assert({:ok, _} = ExGIP.advance(c.beta, @alpha, id))
+
+      assert {:ok, %{"status" => "completed", "sequence" => 3} = outcome} =
+               Client.sync(c.client, handle)
+
+      assert {:ok, ^outcome} = ExGIP.advance(c.beta, @alpha, id)
+    end
+  end
+end

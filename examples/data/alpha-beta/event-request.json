@@ -1,0 +1,10 @@
+{
+  "gip": "0.1",
+  "from": "https://alpha.example",
+  "to": "https://beta.example",
+  "type": "event_request",
+  "relates_to": "alpha-beta-001",
+  "request_digest": "4822c2010ba82e4616640001ef698bc5e3d62edca1b58ebb94a34072f5b55e8c",
+  "sequence": 3,
+  "expires_at": "2030-06-01T11:59:15Z"
+}

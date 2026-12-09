@@ -1,0 +1,10 @@
+{
+  "binding": "gip.detached.v1",
+  "document": "examples/alpha-beta/request.json",
+  "public_key": "SYYhejx9tiFpQNZnhpezwHbFknNCNtvofBNMTNjvloQ=",
+  "request_digest": "4822c2010ba82e4616640001ef698bc5e3d62edca1b58ebb94a34072f5b55e8c",
+  "packet": {
+    "body": "ewogICJnaXAiOiAiMC4xIiwKICAidHlwZSI6ICJyZXF1ZXN0IiwKICAiaWQiOiAiYWxwaGEtYmV0YS0wMDEiLAogICJmcm9tIjogImh0dHBzOi8vYWxwaGEuZXhhbXBsZSIsCiAgInRvIjogImh0dHBzOi8vYmV0YS5leGFtcGxlIiwKICAiY2FwYWJpbGl0eSI6ICJhbGxvY2F0aW9uLnJlcXVlc3RAMS4wIiwKICAicmVsYXRpb24iOiB7CiAgICAiaWQiOiAiYWxwaGEtYmV0YS1wYXJ0bmVycyIsCiAgICAiZ2VuZXJhdGlvbiI6IDMKICB9LAogICJwdXJwb3NlIjogImNhcGFjaXR5X3BsYW5uaW5nIiwKICAiZXhwaXJlc19hdCI6ICIyMDMwLTA2LTAxVDEyOjAwOjAwWiIsCiAgImlucHV0IjogewogICAgInVuaXRfcmVmIjogImFscGhhLWJldGEtODIxIgogIH0sCiAgImV2aWRlbmNlX3JlZnMiOiBbCiAgICAiYXR0ZXN0YXRpb24tNDgyIgogIF0KfQo=",
+    "signature": "a7lpgyVIYD7DG1pmKM9aFuRSQTzEyA0XmysqWxXKxiSBze9ADB+MyJc+UuKs7KGE+QrS6glQa+eUPeCYFOBqAA=="
+  }
+}

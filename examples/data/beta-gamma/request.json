@@ -1,0 +1,20 @@
+{
+  "gip": "0.1",
+  "type": "request",
+  "id": "beta-gamma-001",
+  "from": "https://beta.example",
+  "to": "https://gamma.example",
+  "capability": "capacity.reserve@1.0",
+  "relation": {
+    "id": "beta-gamma-partners",
+    "generation": 3
+  },
+  "purpose": "capacity_planning",
+  "expires_at": "2030-06-01T12:00:00Z",
+  "input": {
+    "unit_ref": "beta-gamma-821"
+  },
+  "evidence_refs": [
+    "attestation-482"
+  ]
+}
