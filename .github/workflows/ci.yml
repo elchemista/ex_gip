@@ -39,7 +39,7 @@ jobs:
         with:
           path: |
             _build/dev/*.plt
-            ~/.cache/dialyxir/*.plt
+            ~/.mix/dialyxir_*.plt
           key: dialyzer-${{ runner.os }}-${{ runner.arch }}-${{ steps.beam.outputs.otp-version }}-${{ steps.beam.outputs.elixir-version }}-${{ hashFiles('mix.lock', 'mix.exs') }}
 
       - name: Check types
