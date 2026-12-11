@@ -3,14 +3,13 @@ defmodule ExGIP.Service.Journal do
 
   alias ExGIP.{Contract, Governance, Interaction, Request, Store, Wire}
 
-  @lifetime_seconds 300
   @scope_prefix "local-service:"
 
   @spec scope(binary()) :: binary()
   def scope(principal), do: @scope_prefix <> Wire.digest(principal)
 
   @spec operation(map(), tuple()) :: term()
-  def operation(state, {:submit, scope, id, capability, input, proposal}) do
+  def operation(state, {:submit, scope, id, capability, input, proposal, ttl}) do
     key = [scope, state.owner, id]
 
     case stored(state, key) do
@@ -22,7 +21,7 @@ defmodule ExGIP.Service.Journal do
 
       {:error, :unknown_request} ->
         with :ok <- validate_capability(state, capability, input) do
-          create(state, key, capability, input, proposal)
+          create(state, key, capability, input, proposal, ttl)
         end
 
       error ->
@@ -57,7 +56,8 @@ defmodule ExGIP.Service.Journal do
     end
   end
 
-  defp create(state, [scope, owner, id] = key, capability, input, {:ok, binding}) do
+  defp create(state, [scope, owner, id] = key, capability, input, {:ok, binding}, ttl)
+       when is_integer(ttl) and ttl > 0 do
     with %{from: from, purpose: purpose, relation: relation} <- binding,
          true <- is_binary(from) and is_binary(purpose) and is_map(relation) do
       request = %{
@@ -71,7 +71,7 @@ defmodule ExGIP.Service.Journal do
         "purpose" => purpose,
         "relation" => relation,
         "evidence_refs" => Map.get(binding, :evidence_refs, []),
-        "expires_at" => state.clock.() |> DateTime.add(@lifetime_seconds) |> Request.format_time()
+        "expires_at" => state.clock.() |> DateTime.add(ttl) |> Request.format_time()
       }
 
       case Interaction.receive_local(state, key, request) do
@@ -84,7 +84,7 @@ defmodule ExGIP.Service.Journal do
     end
   end
 
-  defp create(_, _, _, _, _), do: {:error, :forbidden}
+  defp create(_, _, _, _, _, _), do: {:error, :forbidden}
 
   defp validate_capability(state, capability, input) do
     case state.caps[capability] do

@@ -153,6 +153,28 @@ defmodule ExGIP.GovernedServiceRuntimeEdgeTest do
     assert {:error, :forbidden} = Runtime.status(runtime, @subject, "hidden")
   end
 
+  test "retains the original deadline across retries even if the configured TTL changes" do
+    clock = start_supervised!({Agent, fn -> @now end})
+    runtime = start_reports(clock: fn -> Agent.get(clock, & &1) end)
+    extended = Keyword.put(runtime, :request_ttl, 900)
+
+    assert {:ok, %{"status" => "awaiting_approval"}} =
+             Runtime.submit(runtime, @subject, "report.submit", "1.0", @input, "short")
+
+    assert {:ok, %{"status" => "awaiting_approval"}} =
+             Runtime.submit(extended, @subject, "report.submit", "1.0", @input, "long")
+
+    Agent.update(clock, &DateTime.add(&1, 301))
+
+    assert {:ok, %{"status" => "expired"}} =
+             Runtime.submit(extended, @subject, "report.submit", "1.0", @input, "short")
+
+    assert :ok = Runtime.put_review(runtime, @subject, "long", @facts)
+
+    assert {:ok, %{"status" => "completed"}} =
+             Runtime.submit(runtime, @subject, "report.submit", "1.0", @input, "long")
+  end
+
   defp start_reports(overrides) do
     opts = [secret: :crypto.strong_rand_bytes(32), clock: fn -> @now end]
     start_supervised!({Node, {Reports, Keyword.merge(opts, overrides)}})

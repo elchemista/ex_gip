@@ -12,6 +12,7 @@ defmodule ExGIP.Service.Runtime do
   alias ExGIP.Service.Journal
 
   @type result :: ExGIP.result(ExGIP.document())
+  @default_request_ttl 300
   @request_id ~r/\A[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\z/
 
   @doc "Lists capabilities that the authenticated subject is authorized to discover."
@@ -32,8 +33,9 @@ defmodule ExGIP.Service.Runtime do
          :ok <- authorize(opts, subject, :submit, cap),
          {:ok, scope} <- scope(opts, subject),
          reference = cap.id <> "@" <> cap.version,
+         ttl = Keyword.get(opts, :request_ttl, @default_request_ttl),
          proposal = authorization(opts).proposal(subject, cap, opts[:context]),
-         :ok <- call(opts, {:submit, scope, request_id, reference, input, proposal}),
+         :ok <- call(opts, {:submit, scope, request_id, reference, input, proposal, ttl}),
          {:ok, _} <- advance(opts, scope, request_id) do
       submission_outcome(opts, subject, cap, scope, request_id)
     end

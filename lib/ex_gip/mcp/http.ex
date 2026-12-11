@@ -13,6 +13,8 @@ defmodule ExGIP.MCP.HTTP do
     forbidden: "The service refused this operation.",
     invalid_contract: "Input does not match the capability contract.",
     invalid_request: "Invalid request.",
+    document_too_large: "Request exceeds the configured limit.",
+    journal_full: "Service unavailable. The request journal is at capacity.",
     unavailable: "Service unavailable. Check status with the same request ID."
   }
 

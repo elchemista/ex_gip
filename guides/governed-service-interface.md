@@ -142,7 +142,9 @@ An operator that approves this request can record a decision with
 The worker can advance it from there. After a timeout, look up the same ID
 or submit the original input and pinned version with that ID. A changed
 proposal with the same ID conflicts. The journal's persistence and retention
-settings apply to local requests. [Storage guide](storage.md)
+settings apply to local requests. Set `request_ttl` on `ServicePlug` to allow
+more time for evidence or approval. The default is 300 seconds.
+[Storage guide](storage.md)
 
 ## Import a remote service
 

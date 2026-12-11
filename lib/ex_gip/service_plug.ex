@@ -76,7 +76,8 @@ defmodule ExGIP.ServicePlug do
         service: service,
         gateway: gateway,
         authorization: authorization,
-        context: opts[:context]
+        context: opts[:context],
+        request_ttl: positive_option!(opts, :request_ttl, 300)
       ],
       selections: selections,
       gateway_plug: gateway_config(opts, gateway, carriers),
