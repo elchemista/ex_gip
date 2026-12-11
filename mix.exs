@@ -18,7 +18,7 @@ defmodule ExGIP.MixProject do
 
   defp docs do
     groups = [
-      "Get started": ["README.md", "guides/overview.md"],
+      "Get started": ["README.md", "guides/overview.md", "guides/guida-pratica.md"],
       "Use ExGIP": [
         "guides/declarative-services.md",
         "guides/service-dsl.md",

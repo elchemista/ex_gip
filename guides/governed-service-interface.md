@@ -4,6 +4,11 @@ An `ExGIP.Service` can publish a Service Card and mount several interfaces for
 the same versioned capabilities. The gateway applies the same input and output
 contracts, governance review, journal and local handler across those interfaces.
 
+Run `mix run examples/governed_service.exs` to try the Animalia walkthrough
+over real loopback HTTP and WebSocket connections. The script checks discovery,
+submission, approval, status and retries as it goes.
+[Step-by-step walkthrough in Italian](guida-pratica.md)
+
 ```elixir
 defmodule Animalia.Service do
   use ExGIP.Service

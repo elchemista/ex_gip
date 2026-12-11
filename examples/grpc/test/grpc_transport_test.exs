@@ -3,8 +3,8 @@ defmodule ExGIP.GRPCExample.TransportTest do
 
   @moduletag capture_log: true
 
-  alias ExGIP.{Request, Wire}
   alias ExGIP.GRPCExample.{Alpha, Beta, Listener, Transport}
+  alias ExGIP.{Request, Wire}
 
   setup context do
     {alpha_key, alpha_seed} = :crypto.generate_key(:eddsa, :ed25519)

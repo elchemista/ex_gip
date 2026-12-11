@@ -55,7 +55,25 @@ and submits a read-only query via the registered tools. It retrieves the
 verified completion through a separate status tool.
 [Register a governed MCP tool](mcp.md) · [Elixir example](../examples/mcp.exs)
 
+```sh
+uv run examples/governed_service_client.py
+```
+
+The SDK can also start the Animalia demo and use MCP Streamable HTTP to
+list its tools, submit a report and poll the same request ID. The demo
+supplies the operator approval through the server's local terminal input.
+[Python HTTP example](../examples/governed_service_client.py)
+
 ## A2A
+
+```sh
+mix run examples/a2a.exs
+```
+
+The demo runs a loopback HTTP endpoint with the GIP extension. It verifies
+that the host rejects an unknown credential, sends a signed proposal through
+`SendMessage`, reads the signed receipt and completion, and retries the same
+request. [Runnable example](../examples/a2a.exs)
 
 An A2A 1.0 host can advertise `ExGIP.A2A.extension/0` in its Agent Card and
 delegate the negotiated JSON-RPC `SendMessage` request after authenticating the

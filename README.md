@@ -10,6 +10,9 @@ The Governed Service Interface profile adds a Service Card and lets an
 `ExGIP.Service` declare REST, OpenAPI, MCP and native GIP interfaces from
 the same capability catalog. [Governed Service Interface guide](guides/governed-service-interface.md)
 
+Run the Animalia demo with `mix run examples/governed_service.exs`.
+[Guida pratica in italiano con esempi da lanciare](guides/guida-pratica.md)
+
 ## Run the two-node example
 
 From the checkout, run this with Elixir 1.18 or later.
