@@ -23,6 +23,7 @@ defmodule ExGIP.MixProject do
         "guides/declarative-services.md",
         "guides/service-dsl.md",
         "guides/governed-service-interface.md",
+        "guides/servizi-dinamici.md",
         "guides/interaction-lifecycle.md",
         "guides/transports.md",
         "guides/storage.md",
@@ -51,13 +52,20 @@ defmodule ExGIP.MixProject do
           ExGIP.Request,
           ExGIP.Handle,
           ExGIP.Bundle,
-          ExGIP.Worker
+          ExGIP.Worker,
+          ExGIP.Service.Definition,
+          ExGIP.Service.Capability,
+          ExGIP.Service.Registry,
+          ExGIP.Service.Revision
         ],
         "Extension behaviours": [
           ExGIP.Transport,
           ExGIP.Store,
           ExGIP.Governance,
           ExGIP.Service.Authorization,
+          ExGIP.Service.Administration,
+          ExGIP.Service.Binding,
+          ExGIP.Service.Store,
           ExGIP.Schema
         ]
       ]

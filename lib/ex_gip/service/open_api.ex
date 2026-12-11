@@ -111,7 +111,7 @@ defmodule ExGIP.Service.OpenAPI do
           {401, "Authentication required"},
           {403, "Submission refused"},
           {404, "Capability unavailable"},
-          {409, "Request ID already bound to different content"},
+          {409, "Request ID or service revision conflict"},
           {410, "Request history retired"},
           {413, "Request exceeds the configured limit"},
           {415, "Content-Type must be application/json"},

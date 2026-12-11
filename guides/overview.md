@@ -11,6 +11,7 @@ staging an effect. Both sides journal the interaction and its observations.
 | Run your first request | [Quick start](../README.md) |
 | Declare a service and export its manifest and schemas | [Service DSL](service-dsl.md) |
 | Start a node, import contracts and configure named routes | [Declarative services](declarative-services.md) |
+| Publish definitions, contracts and interface changes at runtime | [Runtime services guide](servizi-dinamici.md) |
 | Submit, inspect, recover or retry an interaction | [Interaction lifecycle](interaction-lifecycle.md) |
 | Mount the gateway in Bandit, Cowboy or an existing Plug router | [HTTP, OpenAPI and WebSocket](transports.md) |
 | Implement delivery over another protocol | [Custom transport behaviour](custom-transports.md) |

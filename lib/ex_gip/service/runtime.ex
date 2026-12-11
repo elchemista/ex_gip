@@ -9,11 +9,13 @@ defmodule ExGIP.Service.Runtime do
   """
 
   alias ExGIP.{Service, Wire}
-  alias ExGIP.Service.Journal
+  alias ExGIP.Service.{Journal, Registry, Revision}
 
   @typedoc "Configuration for routing authenticated commands to a service gateway."
   @type option ::
           {:service, module()}
+          | {:registry, GenServer.server()}
+          | {:snapshot, Revision.t()}
           | {:authorization, module()}
           | {:gateway, ExGIP.gateway()}
           | {:context, term()}
@@ -28,8 +30,8 @@ defmodule ExGIP.Service.Runtime do
   @spec capabilities([option()], Service.Authorization.subject()) :: [Service.capability()]
   def capabilities(opts, subject) do
     opts
-    |> Keyword.fetch!(:service)
-    |> Service.catalog()
+    |> source()
+    |> catalog()
     |> Enum.filter(&(authorize(opts, subject, :discover, &1) == :ok))
   end
 
@@ -53,6 +55,8 @@ defmodule ExGIP.Service.Runtime do
         ) ::
           result()
   def submit(opts, subject, id, version, input, request_id) do
+    opts = pin(opts)
+
     with :ok <- validate_id(request_id),
          {:ok, input} <- object(input),
          {:ok, cap} <- find_capability(opts, id, version),
@@ -61,7 +65,9 @@ defmodule ExGIP.Service.Runtime do
          reference = cap.id <> "@" <> cap.version,
          ttl = Keyword.get(opts, :request_ttl, @default_request_ttl),
          proposal = authorization(opts).proposal(subject, cap, opts[:context]),
-         :ok <- call(opts, {:submit, scope, request_id, reference, input, proposal, ttl}),
+         revision = if(opts[:snapshot], do: opts[:snapshot].number),
+         :ok <-
+           call(opts, {:submit, scope, request_id, reference, input, proposal, ttl, revision}),
          {:ok, _} <- advance(opts, scope, request_id) do
       submission_outcome(opts, subject, cap, scope, request_id)
     end
@@ -87,11 +93,12 @@ defmodule ExGIP.Service.Runtime do
   """
   @spec status([option()], Service.Authorization.subject(), String.t()) :: result()
   def status(opts, subject, request_id) do
+    opts = pin(opts)
+
     with :ok <- validate_id(request_id),
          {:ok, scope} <- scope(opts, subject),
-         {:ok, reference, event} <- call(opts, {:status, scope, request_id}),
-         [id, version] = String.split(reference, "@", parts: 2),
-         {:ok, cap} <- find_capability(opts, id, version),
+         {:ok, capability, event} <- call(opts, {:status, scope, request_id}),
+         {:ok, cap} <- status_capability(opts, capability),
          :ok <- authorize(opts, subject, :status, cap) do
       {:ok, outcome(event, request_id)}
     end
@@ -112,7 +119,7 @@ defmodule ExGIP.Service.Runtime do
           :ok | {:error, atom()}
   def put_review(opts, subject, request_id, facts) do
     with :ok <- validate_id(request_id), {:ok, scope} <- scope(opts, subject) do
-      call(opts, {:review, scope, request_id, facts})
+      call(pin(opts), {:review, scope, request_id, facts})
     end
   end
 
@@ -140,14 +147,44 @@ defmodule ExGIP.Service.Runtime do
   end
 
   defp find_capability(opts, id, version) do
-    case Enum.find(
-           Service.catalog(Keyword.fetch!(opts, :service)),
-           &(&1.id == id and &1.version == version)
-         ) do
-      nil -> {:error, :unknown_capability}
-      capability -> {:ok, capability}
+    capability = Enum.find(catalog(source(opts)), &(&1.id == id and &1.version == version))
+
+    cond do
+      capability ->
+        {:ok, capability}
+
+      opts[:snapshot] && is_binary(id) && is_binary(version) ->
+        call(opts, {:capability, id <> "@" <> version})
+
+      true ->
+        {:error, :unknown_capability}
     end
   end
+
+  defp status_capability(_, capability) when is_map(capability), do: {:ok, capability}
+
+  defp status_capability(opts, reference) do
+    [id, version] = String.split(reference, "@", parts: 2)
+    find_capability(opts, id, version)
+  end
+
+  defp pin(opts) do
+    case source(opts) do
+      %Revision{} = snapshot -> Keyword.put(opts, :snapshot, snapshot)
+      _service -> opts
+    end
+  end
+
+  defp source(opts) do
+    cond do
+      opts[:snapshot] -> opts[:snapshot]
+      opts[:registry] -> Registry.snapshot(opts[:registry])
+      true -> Keyword.fetch!(opts, :service)
+    end
+  end
+
+  defp catalog(%Revision{bundle: bundle}), do: bundle.catalog
+  defp catalog(service), do: Service.catalog(service)
 
   defp validate_id(id) do
     if is_binary(id) and Regex.match?(@request_id, id), do: :ok, else: {:error, :invalid_request}
@@ -162,12 +199,26 @@ defmodule ExGIP.Service.Runtime do
 
   defp authorization(opts), do: Keyword.fetch!(opts, :authorization)
 
-  defp gateway(opts),
-    do: Keyword.get_lazy(opts, :gateway, fn -> Keyword.fetch!(opts, :service) end)
+  defp gateway(opts) do
+    Keyword.get_lazy(opts, :gateway, fn ->
+      if opts[:registry],
+        do: Registry.gateway(opts[:registry]),
+        else: Keyword.fetch!(opts, :service)
+    end)
+  end
+
+  defp identity(%Revision{definition: definition}), do: definition.identity
+  defp identity(service), do: service.identity()
 
   defp call(opts, operation) do
-    service = Keyword.fetch!(opts, :service)
-    GenServer.call(gateway(opts), {:local_service, service.identity(), operation})
+    owner = identity(source(opts))
+
+    message =
+      if opts[:registry],
+        do: {:local_service, owner, opts[:registry], operation},
+        else: {:local_service, owner, operation}
+
+    GenServer.call(gateway(opts), message)
   catch
     :exit, _ -> {:error, :unavailable}
   end

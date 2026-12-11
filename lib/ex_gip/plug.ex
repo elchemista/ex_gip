@@ -61,17 +61,15 @@ defmodule ExGIP.Plug do
   @impl Plug
   @spec call(Plug.Conn.t(), config()) :: Plug.Conn.t()
   def call(%{method: "GET", path_info: ["openapi.json"]} = conn, config) do
-    case Response.manifest(config.gateway) do
-      {:ok, manifest} -> send_open_api(conn, config, manifest)
-      {:error, :unknown_manifest} -> send_open_api(conn, config, nil)
+    case Response.discovery(config.gateway) do
+      {:ok, discovery} -> send_open_api(conn, config, discovery)
       {:error, reason} -> send_error(conn, reason)
     end
   end
 
   def call(%{method: "GET", path_info: [".well-known", "gip-manifest"]} = conn, config) do
-    case Response.manifest(config.gateway) do
-      {:ok, manifest} -> send_json(conn, 200, JSON.encode!(manifest))
-      {:error, :unknown_manifest} -> send_json(conn, 404, ~s({"error":"unknown_manifest"}))
+    case Response.discovery(config.gateway) do
+      {:ok, discovery} -> send_manifest(conn, discovery)
       {:error, reason} -> send_error(conn, reason)
     end
   end
@@ -81,15 +79,44 @@ defmodule ExGIP.Plug do
   end
 
   def call(%{method: "GET", path_info: ["gip", "ws"]} = conn, config) do
-    if :websocket in config.carriers, do: upgrade(conn, config), else: not_found(conn)
+    if :websocket in config.carriers, do: upgrade_active(conn, config), else: not_found(conn)
   end
 
   def call(conn, _config), do: not_found(conn)
 
-  defp send_open_api(conn, config, manifest) do
+  @doc false
+  @spec put_revision_header(Plug.Conn.t(), pos_integer() | nil) :: Plug.Conn.t()
+  def put_revision_header(conn, nil), do: conn
+
+  def put_revision_header(conn, number),
+    do: put_resp_header(conn, "x-gip-service-revision", Integer.to_string(number))
+
+  defp send_open_api(conn, config, discovery) do
     mount = "/" <> Enum.join(conn.script_name, "/")
-    body = JSON.encode!(OpenAPI.document(manifest, base_path: mount, carriers: config.carriers))
-    send_json(conn, 200, body)
+    carriers = active_carriers(config.carriers, discovery.interfaces)
+
+    body =
+      JSON.encode!(OpenAPI.document(discovery.manifest, base_path: mount, carriers: carriers))
+
+    conn |> put_revision_header(discovery.revision) |> send_json(200, body)
+  end
+
+  defp send_manifest(conn, discovery) do
+    conn = put_revision_header(conn, discovery.revision)
+
+    case discovery.manifest do
+      nil -> send_json(conn, 404, ~s({"error":"unknown_manifest"}))
+      manifest -> send_json(conn, 200, JSON.encode!(manifest))
+    end
+  end
+
+  defp active_carriers(carriers, nil), do: carriers
+
+  defp active_carriers(carriers, interfaces) do
+    Enum.filter(carriers, fn
+      :http -> Keyword.has_key?(interfaces, :gip)
+      :websocket -> Keyword.has_key?(interfaces, :websocket)
+    end)
   end
 
   defp dispatch_http(conn, config) do
@@ -98,6 +125,21 @@ defmodule ExGIP.Plug do
       read_and_dispatch(conn, config)
     else
       _other -> send_error(conn, :unsupported_media_type)
+    end
+  end
+
+  defp upgrade_active(conn, config) do
+    case Response.discovery(config.gateway) do
+      {:ok, discovery} ->
+        conn = put_revision_header(conn, discovery.revision)
+
+        if :websocket in active_carriers(config.carriers, discovery.interfaces),
+          do: upgrade(conn, config),
+          else: send_error(conn, :carrier_disabled)
+
+      {:error, :gateway_unavailable} ->
+        # Retain frame-level gateway errors through service restarts.
+        upgrade(conn, config)
     end
   end
 
@@ -123,7 +165,7 @@ defmodule ExGIP.Plug do
 
     case read_body(conn, limits) do
       {:ok, data, conn} when byte_size(data) <= config.max_packet_bytes ->
-        {status, body} = Response.dispatch(config.gateway, data)
+        {status, body} = Response.dispatch(config.gateway, data, :gip)
         send_json(conn, status, body)
 
       {shape, _data, conn} when shape in [:more, :ok] ->

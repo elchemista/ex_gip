@@ -5,6 +5,9 @@ defmodule ExGIP.MCP.Adapter do
   The context is rebuilt for each call. Its capability list is filtered by
   local discovery policy. Submit and status always pass through the governed
   service runtime using the authority established by the host application.
+
+  A registry-backed service provides its active revision number and identity.
+  The service module is optional when the definition comes from data.
   """
 
   @typedoc "A structured tool result or diagnostic supplied by the adapter."
@@ -12,7 +15,9 @@ defmodule ExGIP.MCP.Adapter do
 
   @typedoc "Capabilities and governed operations bound to one authenticated request."
   @type context :: %{
-          service: module(),
+          optional(:service_identity) => String.t(),
+          optional(:revision) => pos_integer() | nil,
+          service: module() | nil,
           capabilities: [ExGIP.Service.capability()],
           adapter_options: keyword(),
           submit: (String.t(), String.t(), ExGIP.document(), String.t() -> result()),

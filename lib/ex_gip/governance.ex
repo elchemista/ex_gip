@@ -13,6 +13,9 @@ defmodule ExGIP.Governance do
   @doc """
   Stages the outcome and new local resources for an admitted request.
 
+  Static services implement this callback. Runtime services select an
+  implementation through their published `ExGIP.Service.Binding`.
+
   Return JSON objects for the output and resources. The gateway validates the
   serialized output against the capability schema and commits both objects in
   the same transaction. Keep external I/O outside this callback.
@@ -21,9 +24,10 @@ defmodule ExGIP.Governance do
               {:ok, ExGIP.document(), map()} | {:error, atom()}
   @doc "Supplies current local review facts when an operator has not installed a durable review."
   @callback review(ExGIP.document(), term()) :: review()
-  @optional_callbacks review: 2
+  @optional_callbacks review: 2, execute: 3
 
   alias ExGIP.{Contract, Journal, Store, Wire}
+  alias ExGIP.Service.Activation
 
   @doc false
   @spec relation(Store.t(), String.t()) :: ExGIP.document() | nil
@@ -120,6 +124,9 @@ defmodule ExGIP.Governance do
     cond do
       !fresh?(r, now) ->
         {"expired", "deadline_passed"}
+
+      Activation.revoked?(s, r["capability"]) ->
+        {"declined", "capability_revoked"}
 
       is_nil(cap) ->
         {"declined", "unknown_capability"}

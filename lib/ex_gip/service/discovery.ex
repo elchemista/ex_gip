@@ -6,6 +6,10 @@ defmodule ExGIP.Service.Discovery do
   Discovery resolves advertised interfaces without connecting to them. It fetches
   contracts only from the trusted origin, with redirects disabled. The resulting
   bundle can be supplied to a client after configuring local peer and route trust.
+
+  A revision published in the `x-gip-service-revision` response header must
+  match across the card, manifest and every schema. The imported bundle
+  includes the revision when the service supplies it.
   """
 
   alias ExGIP.{Contract, Wire}
@@ -13,6 +17,7 @@ defmodule ExGIP.Service.Discovery do
 
   @typedoc "The verified card, pinned contracts and advertised interfaces with absolute URLs."
   @type bundle :: %{
+          optional(:revision) => pos_integer(),
           card: ExGIP.document(),
           manifest: ExGIP.document(),
           schemas: [ExGIP.document()],
@@ -22,7 +27,8 @@ defmodule ExGIP.Service.Discovery do
   @typedoc "Discovery trust, transport and document limits."
   @type option ::
           {:expected_identity, ExGIP.identity()}
-          | {:get, (String.t() -> {:ok, binary()} | {:error, term()})}
+          | {:get,
+             (String.t() -> {:ok, binary()} | {:ok, binary(), pos_integer()} | {:error, term()})}
           | {:max_document_bytes, pos_integer()}
           | {:max_schema_documents, non_neg_integer()}
           | {:timeout, pos_integer()}
@@ -39,21 +45,28 @@ defmodule ExGIP.Service.Discovery do
   `:get` may supply a host-owned HTTP binding that returns raw JSON bytes. It
   receives an absolute URL on the configured origin. If it follows redirects or
   supplies credentials, the host enforces the same trust boundaries.
+
+  Return `{:ok, bytes, revision}` from a custom binding to include revision
+  metadata. If the documents have different revisions or only some report a
+  revision, discovery returns `{:error, :service_revision_changed}`. Fetch a
+  fresh bundle to read the new publication. Services that omit all revision
+  markers can still be imported.
   """
   @spec fetch(String.t(), [option()]) :: {:ok, bundle()} | {:error, term()}
   def fetch(origin, opts \\ []) do
     with {:ok, origin} <- origin(origin),
-         {:ok, card} <- document(origin, Card.path(), opts),
+         {:ok, card, revision} <- document(origin, Card.path(), opts),
          :ok <- Card.validate(card),
          :ok <- match_identity(card["id"], Keyword.get(opts, :expected_identity, card["id"])),
-         {:ok, manifest} <- document(origin, card["manifest"], opts),
+         {:ok, manifest} <- document_at_revision(origin, card["manifest"], revision, opts),
          :ok <- Contract.validate(Contract.new([]), Contract.core("manifest"), manifest),
          :ok <- match_identity(card["id"], manifest["identity"]["id"]),
          :ok <- match_capabilities(card, manifest),
-         {:ok, schemas} <- schemas(origin, manifest, opts),
+         {:ok, schemas} <- schemas(origin, manifest, revision, opts),
          :ok <- validate_bundle(manifest, schemas) do
       interfaces = Enum.map(card["interfaces"], &resolve_interface(origin, &1))
-      {:ok, %{card: card, manifest: manifest, schemas: schemas, interfaces: interfaces}}
+      bundle = %{card: card, manifest: manifest, schemas: schemas, interfaces: interfaces}
+      {:ok, if(revision, do: Map.put(bundle, :revision, revision), else: bundle)}
     end
   end
 
@@ -89,21 +102,29 @@ defmodule ExGIP.Service.Discovery do
     if MapSet.subset?(listed, available), do: :ok, else: {:error, :capability_mismatch}
   end
 
-  defp schemas(origin, manifest, opts) do
+  defp schemas(origin, manifest, revision, opts) do
     refs = manifest["capabilities"] |> Enum.flat_map(&[&1["input"], &1["output"]]) |> Enum.uniq()
 
     if length(refs) <= Keyword.get(opts, :max_schema_documents, 256) do
-      Enum.reduce_while(refs, {:ok, []}, &load_schema(origin, &1, &2, opts))
+      Enum.reduce_while(refs, {:ok, []}, &load_schema(origin, &1, &2, revision, opts))
     else
       {:error, :too_many_schemas}
     end
   end
 
-  defp load_schema(origin, ref, {:ok, schemas}, opts) do
-    case document(origin, ref, opts) do
+  defp load_schema(origin, ref, {:ok, schemas}, revision, opts) do
+    case document_at_revision(origin, ref, revision, opts) do
       {:ok, %{"$id" => ^ref} = schema} -> {:cont, {:ok, [schema | schemas]}}
       {:ok, _} -> {:halt, {:error, :schema_id_mismatch}}
       error -> {:halt, error}
+    end
+  end
+
+  defp document_at_revision(origin, reference, revision, opts) do
+    case document(origin, reference, opts) do
+      {:ok, document, ^revision} -> {:ok, document}
+      {:ok, _, _} -> {:error, :service_revision_changed}
+      error -> error
     end
   end
 
@@ -118,13 +139,23 @@ defmodule ExGIP.Service.Discovery do
     limit = Keyword.get(opts, :max_document_bytes, 1_048_576)
     get = Keyword.get(opts, :get, &download(&1, opts, limit))
 
-    with {:ok, url} <- same_origin(origin, reference),
-         {:ok, bytes} <- get.(url) do
-      if is_binary(bytes) and byte_size(bytes) <= limit,
-        do: Wire.decode(bytes),
-        else: {:error, :invalid_document}
-    end
+    with {:ok, url} <- same_origin(origin, reference), do: decode_document(get.(url), limit)
   end
+
+  defp decode_document({:ok, bytes}, limit), do: decode_document(bytes, limit, nil)
+
+  defp decode_document({:ok, bytes, revision}, limit) when is_integer(revision) and revision > 0,
+    do: decode_document(bytes, limit, revision)
+
+  defp decode_document({:ok, _, _}, _), do: {:error, :invalid_service_revision}
+  defp decode_document(result, _limit), do: result
+
+  defp decode_document(bytes, limit, revision)
+       when is_binary(bytes) and byte_size(bytes) <= limit do
+    with {:ok, document} <- Wire.decode(bytes), do: {:ok, document, revision}
+  end
+
+  defp decode_document(_, _, _), do: {:error, :invalid_document}
 
   defp same_origin(origin, reference) do
     with {:ok, %URI{query: nil, fragment: nil, userinfo: nil} = uri} <- URI.new(reference),
@@ -184,13 +215,33 @@ defmodule ExGIP.Service.Discovery do
       {:ok, %Req.Response{status: 200} = response} ->
         if Req.Response.get_private(response, :gip_too_large),
           do: {:error, :response_too_large},
-          else: {:ok, response.body}
+          else: response_document(response)
 
       {:ok, %Req.Response{status: status}} ->
         {:error, {:http_status, status}}
 
       {:error, reason} ->
         {:error, {:connection, reason}}
+    end
+  end
+
+  defp response_document(response) do
+    case Req.Response.get_header(response, "x-gip-service-revision") do
+      [] ->
+        {:ok, response.body}
+
+      [<<first, _::binary>> = value] when first in ?1..?9 ->
+        revision_document(response.body, value)
+
+      _ ->
+        {:error, :invalid_service_revision}
+    end
+  end
+
+  defp revision_document(bytes, value) do
+    case Integer.parse(value) do
+      {revision, ""} -> {:ok, bytes, revision}
+      _ -> {:error, :invalid_service_revision}
     end
   end
 end

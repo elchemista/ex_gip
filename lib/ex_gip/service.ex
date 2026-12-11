@@ -37,6 +37,7 @@ defmodule ExGIP.Service do
   """
 
   alias ExGIP.{Contract, Wire}
+  alias ExGIP.Service.{Capability, Data, Definition}
 
   @draft "https://json-schema.org/draft/2020-12/schema"
   @service_options [
@@ -82,12 +83,17 @@ defmodule ExGIP.Service do
   @callback manifest() :: ExGIP.document() | nil
   @doc "Returns the declared payload schemas with absolute, versioned IDs."
   @callback schemas() :: [ExGIP.document()]
+  @doc "Returns the service's data definition when the module supports runtime publication."
+  @callback definition() :: Definition.t()
+
+  @optional_callbacks definition: 0
 
   @typedoc "The semantic command and examples associated with a capability."
   @type language :: %{canonical: String.t(), aliases: [String.t()], examples: [String.t()]}
 
   @typedoc "One declared version of an operation and its application contracts."
   @type capability :: %{
+          optional(:binding) => ExGIP.document() | nil,
           id: String.t(),
           version: String.t(),
           description: String.t(),
@@ -266,7 +272,7 @@ defmodule ExGIP.Service do
     definitions = Module.get_attribute(owner, :ex_gip_capabilities) |> Enum.reverse()
     declarations = Module.get_attribute(owner, :ex_gip_declarations)
 
-    {identity, manifest, schemas, handlers, discovery} =
+    {identity, manifest, schemas, handlers, discovery, definition} =
       compile_service(environment, options, definitions, declarations)
 
     quote do
@@ -284,6 +290,11 @@ defmodule ExGIP.Service do
       @impl ExGIP.Service
       @spec schemas() :: [ExGIP.document()]
       def schemas, do: unquote(Macro.escape(schemas))
+
+      @doc "Returns this service's portable definition for use with a runtime registry."
+      @impl ExGIP.Service
+      @spec definition() :: ExGIP.Service.Definition.t()
+      def definition, do: unquote(Macro.escape(definition))
 
       @doc false
       @spec __ex_gip_discovery__() :: ExGIP.Service.discovery()
@@ -357,6 +368,94 @@ defmodule ExGIP.Service do
     Path.join(["schemas", segment(id), segment(version), "#{direction}.schema.json"])
   end
 
+  @doc false
+  @spec compile_definition!(Definition.t(), [interface()]) :: Definition.bundle()
+  def compile_definition!(definition, interfaces) do
+    identity = %{
+      "id" => definition.identity,
+      "type" => Atom.to_string(definition.type),
+      "name" => definition.name
+    }
+
+    validate!(Contract.new([]), "identity", identity, "domain identity")
+    endpoint = endpoint!(definition.endpoint || definition.identity <> "/gip", definition.binding)
+    options = [endpoint: endpoint, binding: definition.binding, profile: definition.profile]
+
+    published =
+      definition.capabilities
+      |> Enum.sort()
+      |> Enum.flat_map(fn
+        {_ref, %{status: :draft}} -> []
+        {_ref, capability} -> [definition_entry!(definition.identity, capability)]
+      end)
+
+    active =
+      Enum.filter(published, fn {_contract, _schemas, _entry, status} -> status == :active end)
+
+    {manifest, schemas} = definition_contracts!(identity, active, options)
+
+    all_schemas =
+      if published == active,
+        do: schemas,
+        else: elem(definition_contracts!(identity, published, options), 1)
+
+    catalog = Enum.map(active, fn {_contract, _schemas, entry, _status} -> entry end)
+    validate_public_dependencies!(catalog)
+    public = Enum.filter(catalog, &(&1.visibility == :public))
+
+    %{
+      revision: definition.revision,
+      manifest: manifest,
+      public_manifest: filter_manifest(manifest, public),
+      schemas: schemas,
+      all_schemas: all_schemas,
+      interfaces: interfaces,
+      catalog: catalog,
+      discovery: %{
+        identity: identity,
+        description: definition.description,
+        domains: definition.domains,
+        interfaces: interfaces,
+        catalog: catalog
+      }
+    }
+  end
+
+  defp definition_contracts!(identity, compiled, options) do
+    capabilities = Enum.map(compiled, fn {capability, _, _, _} -> capability end)
+    schemas = Enum.flat_map(compiled, fn {_, schema, _, _} -> schema end)
+    manifest = build_manifest(identity, capabilities, options)
+    validate_manifest!(manifest, schemas)
+    {manifest, schemas}
+  end
+
+  defp definition_entry!(owner, capability) do
+    input_id = owner <> "/" <> schema_path(capability.id, capability.version, :input)
+    output_id = owner <> "/" <> schema_path(capability.id, capability.version, :output)
+
+    contract = %{
+      "id" => capability.id,
+      "version" => capability.version,
+      "description" => capability.description,
+      "interaction" => Atom.to_string(capability.interaction),
+      "input" => input_id,
+      "output" => output_id,
+      "governance" => capability.governance
+    }
+
+    schemas = [
+      payload_document!(capability.input_schema, input_id),
+      payload_document!(capability.output_schema, output_id)
+    ]
+
+    entry =
+      contract
+      |> catalog_entry(schemas, capability.visibility, capability.language)
+      |> Map.put(:binding, capability.binding)
+
+    {contract, schemas, entry, capability.status}
+  end
+
   defp segment(value) do
     safe = Regex.match?(~r/\A[a-z0-9._-]{1,120}\z/, value)
     reserved = Regex.match?(~r/\A(?:aux|con|nul|prn|com[0-9]|lpt[0-9])(?:\.|\z)/, value)
@@ -389,7 +488,10 @@ defmodule ExGIP.Service do
     catalog = Enum.map(compiled, fn {_, _, _, entry} -> entry end)
     validate_public_dependencies!(catalog)
     discovery = Map.merge(discovery, %{identity: identity, catalog: catalog})
-    {id, manifest, schemas, handler_clauses(environment.module, manifest, handlers), discovery}
+    owner = environment.module
+    definition = dsl_definition(discovery, options, handlers, manual_dispatch?(owner))
+    clauses = handler_clauses(owner, manifest, handlers) ++ binding_clauses(handlers, definition)
+    {id, manifest, schemas, clauses, discovery, definition}
   rescue
     error in [ArgumentError, KeyError, JSV.BuildError] ->
       declaration_error(environment, environment.line, error)
@@ -424,6 +526,58 @@ defmodule ExGIP.Service do
     }
 
     {options, defaults, discovery}
+  end
+
+  defp dsl_definition(discovery, options, handlers, manual?) do
+    handler_refs =
+      MapSet.new(handlers, fn {cap, _handler} -> cap["id"] <> "@" <> cap["version"] end)
+
+    capabilities =
+      Map.new(discovery.catalog, fn entry ->
+        ref = entry.id <> "@" <> entry.version
+
+        binding =
+          if manual? or MapSet.member?(handler_refs, ref),
+            do: %{"type" => "local", "handler" => ref}
+
+        capability =
+          entry
+          |> Map.update!(:interaction, &Data.enum!(&1, [:request, :query], "interaction"))
+          |> Map.merge(%{binding: binding, status: :active})
+          |> then(&struct!(Capability, &1))
+
+        {ref, capability}
+      end)
+
+    identity = discovery.identity
+
+    %Definition{
+      identity: identity["id"],
+      name: identity["name"],
+      type:
+        Data.enum!(identity["type"], [:service, :organization, :person, :agent, :device], "type"),
+      endpoint: options[:endpoint],
+      binding: enum_value(options[:binding]),
+      profile: enum_value(options[:profile]),
+      description: discovery.description,
+      domains: discovery.domains,
+      interfaces: dsl_interfaces(discovery.interfaces),
+      capabilities: capabilities
+    }
+  end
+
+  defp dsl_interfaces(interfaces) do
+    mcp_count = Enum.count(interfaces, &(elem(&1, 0) == :mcp))
+
+    Enum.map(interfaces, fn
+      {:mcp, opts} ->
+        default = if opts[:mode] == :kinetic and mcp_count > 1, do: "/mcp/kinetic", else: "/mcp"
+        path = opts |> Keyword.get(:path, default) |> Data.string!("MCP path")
+        %{"protocol" => "mcp", "mode" => Atom.to_string(opts[:mode]), "path" => path}
+
+      {interface, _opts} ->
+        %{"protocol" => Atom.to_string(interface)}
+    end)
   end
 
   defp declarations_in_order(declarations) do
@@ -634,6 +788,45 @@ defmodule ExGIP.Service do
   defp fallback_handler do
     quote do
       def execute(_request, _resources, _context), do: {:error, :unknown_capability}
+    end
+  end
+
+  defp manual_dispatch?(owner), do: Module.defines?(owner, {:execute, 3}, :def)
+
+  defp binding_clauses(handlers, definition) do
+    registered =
+      Map.new(handlers, fn {cap, handler} -> {cap["id"] <> "@" <> cap["version"], handler} end)
+
+    clauses =
+      for {ref, %{binding: %{"type" => "local"}}} <- Enum.sort(definition.capabilities) do
+        handler = Map.get(registered, ref, :execute)
+
+        quote do
+          def __ex_gip_execute_binding__(unquote(ref), request, resources, context) do
+            unquote(handler)(request, resources, context)
+          end
+        end
+      end
+
+    case clauses do
+      [] ->
+        []
+
+      clauses ->
+        header =
+          quote do
+            @doc false
+            @spec __ex_gip_execute_binding__(String.t(), ExGIP.document(), map(), term()) ::
+                    {:ok, ExGIP.document(), map()} | {:error, atom()}
+          end
+
+        fallback =
+          quote do
+            def __ex_gip_execute_binding__(_reference, _request, _resources, _context),
+              do: {:error, :unknown_capability}
+          end
+
+        [header | clauses] ++ [fallback]
     end
   end
 
