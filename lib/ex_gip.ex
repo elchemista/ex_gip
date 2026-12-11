@@ -25,6 +25,8 @@ defmodule ExGIP do
   @type gateway :: GenServer.server()
   @type result(value) :: {:ok, value} | {:error, atom()}
 
+  alias ExGIP.Service.{Activation, Registry, Revision}
+
   @doc "Starts a gateway with its own identity, database, trusted keys and local governance adapter."
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts) do
@@ -39,6 +41,17 @@ defmodule ExGIP do
   """
   @spec dispatch(gateway(), binary()) :: ExGIP.Transport.response()
   def dispatch(server, bytes), do: GenServer.call(server, {:dispatch, bytes})
+
+  @doc false
+  @spec dispatch(gateway(), binary(), :gip | :websocket) :: ExGIP.Transport.response()
+  def dispatch(server, bytes, carrier), do: GenServer.call(server, {:dispatch, bytes, carrier})
+
+  @doc false
+  @spec publish_service(gateway(), Revision.t(), (-> :ok | {:error, term()})) ::
+          :ok | {:error, term()}
+  def publish_service(server, revision, commit) do
+    GenServer.call(server, {:publish_service, revision, commit}, :infinity)
+  end
 
   @doc "Verifies a packet and records its observation. The returned document is local to this domain."
   @spec ingest(gateway(), Wire.packet() | binary()) :: result(document())
@@ -143,6 +156,27 @@ defmodule ExGIP do
   @spec published_manifest(gateway()) :: result(document())
   def published_manifest(server), do: GenServer.call(server, :published_manifest)
 
+  @doc """
+  Returns the interaction kind for a pinned capability reference.
+
+  For the gateway's own domain, lookup includes retired and revoked versions
+  retained to handle signed retries. The gateway still evaluates each request
+  against its active governance. For another domain, lookup uses locally
+  imported contracts. A Pulse host can use this function to implement its
+  `:interaction` callback with the destination domain fixed by the connection.
+  """
+  @spec interaction_kind(gateway(), identity(), String.t()) :: :query | :request | nil
+  def interaction_kind(server, domain, reference),
+    do: GenServer.call(server, {:interaction_kind, domain, reference})
+
+  @doc false
+  @spec carrier_discovery(gateway()) :: %{
+          manifest: document() | nil,
+          interfaces: [ExGIP.Service.interface()] | nil,
+          revision: pos_integer() | nil
+        }
+  def carrier_discovery(server), do: GenServer.call(server, :carrier_discovery)
+
   @doc "Installs a locally verified bilateral relationship or closes its generation."
   @spec put_relation(gateway(), document()) :: :ok | {:error, atom()}
   def put_relation(server, relation), do: GenServer.call(server, {:relation, relation})
@@ -165,7 +199,8 @@ defmodule ExGIP do
 
   @impl true
   def init(opts) do
-    schemas = Contract.new(Keyword.fetch!(opts, :payload_schemas))
+    documents = Keyword.fetch!(opts, :payload_schemas)
+    schemas = Contract.new(documents)
     owner = Keyword.fetch!(opts, :owner)
     manifests = Keyword.fetch!(opts, :manifests)
 
@@ -200,16 +235,37 @@ defmodule ExGIP do
       secret: Keyword.fetch!(opts, :secret),
       clock: clock,
       limits: limits,
-      retention: retention
+      retention: retention,
+      activation: nil,
+      registry: opts[:registry_server]
     }
 
-    case Store.open(opts, owner, clock) do
-      {:ok, store} ->
-        Retention.schedule(retention)
-        {:ok, Map.put(state, :store, store)}
+    with {:ok, state} <- activate(state, documents, opts[:handler_registry]),
+         {:ok, store} <- open_store(opts, owner, clock) do
+      Retention.schedule(retention)
+      if state.registry, do: Registry.gateway_ready(state.registry, self())
+      {:ok, Map.put(state, :store, store)}
+    else
+      {:error, reason} -> {:stop, reason}
+    end
+  end
 
+  defp activate(%{registry: nil} = state, _, _), do: {:ok, state}
+
+  defp activate(state, documents, handlers) do
+    with {:ok, activation} <-
+           Activation.load(state.registry, handlers, documents, state.schemas) do
+      {:ok, Activation.install(state, activation)}
+    end
+  end
+
+  defp open_store(opts, owner, clock) do
+    case Store.open(opts, owner, clock) do
       {:error, reason} ->
-        {:stop, {:store_unavailable, reason}}
+        {:error, {:store_unavailable, reason}}
+
+      success ->
+        success
     end
   end
 
@@ -224,12 +280,64 @@ defmodule ExGIP do
     {:reply, if(manifest, do: {:ok, manifest}, else: {:error, :unknown_manifest}), state}
   end
 
+  def handle_call({:interaction_kind, domain, reference}, _from, state) do
+    contracts = if domain == state.owner, do: state.caps, else: state.directory[domain]
+
+    kind =
+      case get_in(contracts, [reference, "interaction"]) do
+        "query" -> :query
+        "request" -> :request
+        nil -> nil
+      end
+
+    {:reply, kind, state}
+  end
+
+  def handle_call(:carrier_discovery, _from, state) do
+    revision = state.activation && state.activation.snapshot
+
+    discovery = %{
+      manifest: state.published_manifest,
+      revision: revision && revision.number,
+      interfaces: revision && revision.bundle.interfaces
+    }
+
+    {:reply, discovery, state}
+  end
+
+  def handle_call({:publish_service, revision, commit}, {caller, _}, state) do
+    with :ok <- authorize_publication(state, caller, revision),
+         {:ok, activation} <- Activation.prepare(state.activation, revision),
+         :ok <- commit.() do
+      {:reply, :ok, Activation.install(state, activation)}
+    else
+      {:error, _} = error -> {:reply, error, state}
+    end
+  end
+
   def handle_call(message, _from, state) do
     result = Store.transaction(state.store, fn -> operation(message, state) end)
     {:reply, result, state}
   end
 
+  defp authorize_publication(%{activation: %Activation{} = activation} = state, caller, revision) do
+    cond do
+      GenServer.whereis(state.registry) != caller -> {:error, :forbidden}
+      revision.definition.identity != state.owner -> {:error, :identity_mismatch}
+      revision.number != activation.snapshot.number + 1 -> {:error, :revision_conflict}
+      true -> :ok
+    end
+  end
+
+  defp authorize_publication(_, _, _), do: {:error, :forbidden}
+
   defp operation({:dispatch, packet}, state), do: Interaction.dispatch(state, packet)
+
+  defp operation({:dispatch, packet, carrier}, state) do
+    if Activation.carrier_enabled?(state, carrier),
+      do: Interaction.dispatch(state, packet),
+      else: {:error, :carrier_disabled}
+  end
 
   defp operation({:event_request, peer, id, seq}, state),
     do: EventRequest.sign(state, peer, id, seq)
@@ -248,10 +356,23 @@ defmodule ExGIP do
   defp operation({:status, :outbound, peer, id}, state),
     do: Interaction.status(state, [state.owner, peer, id])
 
-  defp operation({:local_service, owner, operation}, %{owner: owner} = state),
+  defp operation({:local_service, owner, operation}, %{owner: owner, activation: nil} = state),
     do: ExGIP.Service.Journal.operation(state, operation)
 
   defp operation({:local_service, _owner, _operation}, _state), do: {:error, :unavailable}
+
+  defp operation({:local_service, owner, registry, operation}, %{owner: owner} = state) do
+    with %Activation{} <- state.activation,
+         pid when is_pid(pid) <- GenServer.whereis(state.registry),
+         ^pid <- GenServer.whereis(registry) do
+      ExGIP.Service.Journal.operation(state, operation)
+    else
+      _ -> {:error, :unavailable}
+    end
+  end
+
+  defp operation({:local_service, _owner, _registry, _operation}, _state),
+    do: {:error, :unavailable}
 
   defp operation({:relation, relation}, state), do: Governance.install_relation(state, relation)
   defp operation({:review, raw, facts}, state), do: Governance.put_review(state, raw, facts)

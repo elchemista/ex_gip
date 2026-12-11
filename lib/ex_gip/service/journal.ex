@@ -2,14 +2,16 @@ defmodule ExGIP.Service.Journal do
   @moduledoc false
 
   alias ExGIP.{Contract, Governance, Interaction, Request, Store, Wire}
+  alias ExGIP.Service.Activation
 
   @scope_prefix "local-service:"
 
   @typep proposal :: {:ok, ExGIP.Service.Authorization.proposal()} | {:error, term()}
   @typep operation ::
            {:submit, String.t(), String.t(), String.t(), ExGIP.document(), proposal(),
-            pos_integer()}
+            pos_integer(), pos_integer() | nil}
            | {:status, String.t(), String.t()}
+           | {:capability, String.t()}
            | {:advance, String.t(), String.t()}
            | {:review, String.t(), String.t(), Governance.review()}
 
@@ -19,8 +21,10 @@ defmodule ExGIP.Service.Journal do
 
   @doc false
   @spec operation(map(), operation()) ::
-          :ok | ExGIP.result(ExGIP.document()) | {:ok, String.t(), ExGIP.document()}
-  def operation(state, {:submit, scope, id, capability, input, proposal, ttl}) do
+          :ok
+          | ExGIP.result(ExGIP.document())
+          | {:ok, String.t() | ExGIP.Service.capability(), ExGIP.document()}
+  def operation(state, {:submit, scope, id, capability, input, proposal, ttl, revision}) do
     key = [scope, state.owner, id]
 
     case stored(state, key) do
@@ -31,7 +35,8 @@ defmodule ExGIP.Service.Journal do
         {:error, :id_conflict}
 
       {:error, :unknown_request} ->
-        with :ok <- validate_capability(state, capability, input) do
+        with :ok <- current_submission(state, revision, capability),
+             :ok <- validate_capability(state, capability, input) do
           create(state, key, capability, input, proposal, ttl)
         end
 
@@ -45,10 +50,19 @@ defmodule ExGIP.Service.Journal do
 
     with {:ok, request} <- stored(state, key), {:ok, event} <- Interaction.status(state, key) do
       if state.adapter.disclose?(event, state.context) == true,
-        do: {:ok, request["capability"], event},
+        do: {:ok, status_capability(state, request["capability"]), event},
         else: {:error, :forbidden}
     end
   end
+
+  def operation(%{activation: %Activation{} = activation}, {:capability, reference}) do
+    case Map.fetch(activation.catalog, reference) do
+      {:ok, capability} -> {:ok, capability}
+      :error -> {:error, :unknown_capability}
+    end
+  end
+
+  def operation(_, {:capability, _}), do: {:error, :unknown_capability}
 
   def operation(state, {:advance, scope, id}), do: Interaction.advance(state, scope, id)
 
@@ -109,6 +123,21 @@ defmodule ExGIP.Service.Journal do
         {:error, :unknown_capability}
     end
   end
+
+  defp current_submission(%{activation: %Activation{snapshot: snapshot}} = state, revision, ref) do
+    cond do
+      revision != snapshot.number -> {:error, :revision_conflict}
+      Activation.intake_reason(state, ref) -> {:error, :unknown_capability}
+      true -> :ok
+    end
+  end
+
+  defp current_submission(_, _, _), do: :ok
+
+  defp status_capability(%{activation: %Activation{} = activation}, reference),
+    do: Map.get(activation.catalog, reference, reference)
+
+  defp status_capability(_, reference), do: reference
 
   defp stored(state, key) do
     case Store.request(state.store, key) do

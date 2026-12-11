@@ -2,9 +2,17 @@ defmodule ExGIP.ServicePlug do
   @moduledoc """
   Mounts the interfaces declared by an `ExGIP.Service` under one Plug prefix.
 
-  Pass `:service` and the running `:gateway` (defaults to the service module).
-  Applications can select interfaces explicitly with `:interfaces`. REST and
-  MCP use the application's `:authorization` module and optional `:context`.
+  Pass `:service` and the running `:gateway` (defaults to the service module),
+  or pass `:registry` for a service published at runtime. A dynamic mount reads
+  the registry's active revision and uses its attached gateway. The optional
+  `:interfaces` list limits a dynamic mount to selected protocols. Each
+  revision decides which of those protocols to expose.
+
+  REST and MCP use the application's `:authorization` module and optional
+  `:context`. Configure a Kinetic module for a dynamic MCP mount through
+  `:mcp_adapters`, for example `[kinetic: {MyApp.Kinetic, [dictionary: :animals]}]`.
+  You can also pass `:service` to reuse a DSL module's adapter configuration.
+  The mount exposes a Kinetic route when both the revision and the host opt in.
   The gateway owns governance, lifecycle, disclosure and handler execution.
 
   Signed HTTP and WebSocket exchanges retain their native routes and packet
@@ -23,7 +31,7 @@ defmodule ExGIP.ServicePlug do
   alias ExGIP.HTTP.OpenAPI, as: CarrierOpenAPI
   alias ExGIP.MCP.{HTTP, Standard}
   alias ExGIP.Service
-  alias ExGIP.Service.{OpenAPI, Runtime}
+  alias ExGIP.Service.{OpenAPI, Registry, Revision, Runtime}
   alias ExGIP.Wire
   alias Plug.Conn.Utils
 
@@ -40,6 +48,8 @@ defmodule ExGIP.ServicePlug do
   @typedoc "Options used to mount a declarative service in a Plug router."
   @type option ::
           {:service, module()}
+          | {:registry, GenServer.server()}
+          | {:mcp_adapters, [{:kinetic, module() | {module(), keyword()}}]}
           | {:interfaces, [interface()]}
           | {:authorization, module()}
           | {:context, term()}
@@ -50,21 +60,31 @@ defmodule ExGIP.ServicePlug do
           | ExGIP.Plug.plug_option()
 
   @typedoc "The initialized configuration passed to the Plug callbacks."
-  @type config :: %{
-          service: module(),
-          authorization: module() | nil,
-          context: term(),
-          runtime: keyword(),
-          selections: [{atom(), map() | keyword()}],
-          gateway_plug: ExGIP.Plug.config() | nil,
-          rest: boolean(),
-          mcp: %{[String.t()] => map()},
-          max_request_bytes: pos_integer(),
-          read_timeout: pos_integer(),
-          allowed_origins: [String.t()],
-          authentication_challenge: String.t() | nil,
-          resolver: ExGIP.MCP.Tool.resolver()
-        }
+  @type config :: mounted_config() | dynamic_config()
+
+  @typep mounted_config :: %{
+           service: module() | nil,
+           service_identity: String.t(),
+           revision: Revision.t() | nil,
+           authorization: module() | nil,
+           context: term(),
+           runtime: keyword(),
+           selections: [{atom(), map() | keyword()}],
+           gateway_plug: ExGIP.Plug.config() | nil,
+           rest: boolean(),
+           mcp: %{[String.t()] => map()},
+           max_request_bytes: pos_integer(),
+           read_timeout: pos_integer(),
+           allowed_origins: [String.t()],
+           authentication_challenge: String.t() | nil,
+           resolver: ExGIP.MCP.Tool.resolver()
+         }
+
+  @typep dynamic_config :: %{
+           registry: GenServer.server(),
+           options: [option()],
+           base: map()
+         }
 
   @pending ~w(received needs_information awaiting_approval admitted)
   @reserved_paths [".well-known", "api", "gip", "openapi.json"]
@@ -79,6 +99,7 @@ defmodule ExGIP.ServicePlug do
     unknown_request: 404,
     method_not_allowed: 405,
     id_conflict: 409,
+    revision_conflict: 409,
     retired_request: 410,
     request_too_large: 413,
     document_too_large: 413,
@@ -89,69 +110,137 @@ defmodule ExGIP.ServicePlug do
     rejected: 422
   }
 
-  @doc "Resolves the service declaration and validates the selected interface configuration."
+  @doc "Configures the deployment and selects a module or runtime registry as its source."
   @impl Plug
   @spec init([option()]) :: config()
   def init(opts) do
+    case Keyword.fetch(opts, :registry) do
+      {:ok, registry} -> dynamic_config(opts, registry)
+      :error -> static_config(opts)
+    end
+  end
+
+  defp static_config(opts) do
     service = Keyword.fetch!(opts, :service)
     Code.ensure_compiled!(service)
     selections = selected_interfaces(opts, service)
 
     authorization = opts[:authorization]
     if local_interfaces?(selections), do: validate_authorization!(authorization)
-    mcp = Map.new(Keyword.get_values(selections, :mcp), &{&1.path, validate_adapter!(&1)})
+    Enum.each(Keyword.get_values(selections, :mcp), &validate_adapter!/1)
 
     gateway = Keyword.get(opts, :gateway, service)
+    runtime = [service: service, gateway: gateway] ++ runtime_options(opts)
 
-    carriers =
-      for {interface, _} <- selections,
-          interface in [:gip, :websocket],
-          do: if(interface == :gip, do: :http, else: :websocket)
-
-    %{
+    init_base(opts)
+    |> Map.merge(%{
       service: service,
-      authorization: authorization,
+      service_identity: service.identity(),
+      revision: nil,
+      runtime: runtime,
+      resolver: resolver(service.schemas())
+    })
+    |> mount_interfaces(selections, gateway_config(opts, gateway, carriers(selections)))
+  end
+
+  defp dynamic_config(opts, registry) do
+    if opts[:authorization], do: validate_authorization!(opts[:authorization])
+    mcp_adapters = opts |> mcp_adapters() |> validate_mcp_adapters!()
+    options = Keyword.put(opts, :mcp_adapters, mcp_adapters)
+    validate_dynamic_interfaces!(options)
+    base = Map.put(init_base(options), :runtime, runtime_options(options))
+    %{registry: registry, options: options, base: base}
+  end
+
+  defp init_base(opts) do
+    %{
+      authorization: opts[:authorization],
       context: opts[:context],
-      runtime: [
-        service: service,
-        gateway: gateway,
-        authorization: authorization,
-        context: opts[:context],
-        request_ttl: positive_option!(opts, :request_ttl, 300)
-      ],
-      selections: selections,
-      gateway_plug: gateway_config(opts, gateway, carriers),
-      rest: Keyword.has_key?(selections, :rest),
-      mcp: mcp,
       max_request_bytes: positive_option!(opts, :max_request_bytes, 1_048_576),
       read_timeout: positive_option!(opts, :read_timeout, 5_000),
       allowed_origins: allowed_origins!(opts),
-      authentication_challenge: opts[:authentication_challenge],
-      resolver: {ExGIP.Contract, Map.new(service.schemas(), &{Map.fetch!(&1, "$id"), &1})}
+      authentication_challenge: opts[:authentication_challenge]
     }
+  end
+
+  defp runtime_options(opts) do
+    [
+      authorization: opts[:authorization],
+      context: opts[:context],
+      request_ttl: positive_option!(opts, :request_ttl, 300)
+    ]
+  end
+
+  defp resolver(schemas),
+    do: {ExGIP.Contract, Map.new(schemas, &{Map.fetch!(&1, "$id"), &1})}
+
+  defp mount_interfaces(config, selections, gateway_plug) do
+    Map.merge(config, %{
+      selections: selections,
+      gateway_plug: gateway_plug,
+      rest: Keyword.has_key?(selections, :rest),
+      mcp: Map.new(Keyword.get_values(selections, :mcp), &{&1.path, &1})
+    })
+  end
+
+  defp carriers(selections) do
+    for {interface, _} <- selections,
+        interface in [:gip, :websocket],
+        do: if(interface == :gip, do: :http, else: :websocket)
   end
 
   @doc "Returns Service Card interface descriptors for the selected routes and mount path."
   @spec interfaces(config() | [option()], String.t()) :: [ExGIP.document()]
   def interfaces(config, mount \\ "/")
 
+  def interfaces(%{registry: registry, options: opts}, mount),
+    do: revision_interfaces(Registry.snapshot(registry), opts, mount)
+
   def interfaces(opts, mount) when is_list(opts) do
-    service = Keyword.fetch!(opts, :service)
-    describe_interfaces(selected_interfaces(opts, service), mount)
+    case Keyword.fetch(opts, :registry) do
+      {:ok, registry} ->
+        revision_interfaces(Registry.snapshot(registry), opts, mount)
+
+      :error ->
+        service = Keyword.fetch!(opts, :service)
+        describe_interfaces(selected_interfaces(opts, service), mount)
+    end
   end
 
   def interfaces(%{selections: selections}, mount), do: describe_interfaces(selections, mount)
 
+  @doc """
+  Describes the mounted protocols using a previously fetched service revision.
+
+  Pass the same `:interfaces`, `:mcp_adapters` and optional DSL `:service`
+  used by the dynamic ServicePlug.
+  """
+  @spec revision_interfaces(Revision.t(), [option()], String.t()) :: [ExGIP.document()]
+  def revision_interfaces(%Revision{} = revision, opts, mount),
+    do: describe_interfaces(revision_selections(revision, opts), mount)
+
   @doc "Dispatches a mounted request and authenticates callers of REST and MCP operations."
   @impl Plug
   @spec call(Plug.Conn.t(), config()) :: Plug.Conn.t()
+  def call(conn, %{registry: registry} = config) do
+    case active_revision(registry, config.options[:gateway]) do
+      {:ok, revision, gateway} ->
+        conn
+        |> ExGIP.Plug.put_revision_header(revision.number)
+        |> call(activate_mount(config, revision, gateway))
+
+      :error ->
+        send_error(conn, :unavailable)
+    end
+  end
+
   def call(%{path_info: path} = conn, %{gateway_plug: config})
       when path in [["gip"], ["gip", "ws"]] and is_map(config) do
     ExGIP.Plug.call(conn, config)
   end
 
   def call(%{path_info: [".well-known", "gip-manifest"]} = conn, config),
-    do: public_manifest(conn, config.service)
+    do: public_manifest(conn, manifest(config))
 
   def call(%{path_info: ["openapi.json"]} = conn, %{gateway_plug: gateway} = config)
       when is_map(gateway),
@@ -167,18 +256,64 @@ defmodule ExGIP.ServicePlug do
     end
   end
 
-  defp public_manifest(%{method: "GET"} = conn, service) do
-    case Service.public_manifest(service) do
+  defp activate_mount(%{registry: registry, base: base, options: opts}, revision, gateway) do
+    selections = revision_selections(revision, opts)
+    %{bundle: bundle} = revision
+    identity = bundle.discovery.identity
+
+    runtime =
+      [registry: registry, snapshot: revision, gateway: gateway] ++ base.runtime
+
+    gateway_plug = gateway_config(opts, gateway, carriers(selections))
+
+    base
+    |> Map.merge(%{
+      service: opts[:service],
+      service_identity: identity["id"],
+      revision: revision,
+      runtime: runtime,
+      resolver: resolver(bundle.schemas)
+    })
+    |> mount_interfaces(selections, gateway_plug)
+  end
+
+  defp active_revision(registry, gateway) do
+    revision = Registry.snapshot(registry)
+
+    with {:ok, gateway} <- matching_gateway(gateway, Registry.gateway(registry)) do
+      {:ok, revision, gateway}
+    end
+  catch
+    :exit, _ -> :error
+  end
+
+  defp matching_gateway(nil, configured), do: {:ok, configured}
+  defp matching_gateway(configured, configured), do: {:ok, configured}
+
+  defp matching_gateway(gateway, configured) do
+    with pid when is_pid(pid) <- GenServer.whereis(configured),
+         ^pid <- GenServer.whereis(gateway) do
+      {:ok, configured}
+    else
+      _ -> :error
+    end
+  end
+
+  defp public_manifest(%{method: "GET"} = conn, manifest) do
+    case manifest do
       nil -> send_error(conn, :not_found)
       manifest -> json(conn, 200, manifest)
     end
   end
 
-  defp public_manifest(conn, _service), do: method_not_allowed(conn, "GET")
+  defp public_manifest(conn, _manifest), do: method_not_allowed(conn, "GET")
+
+  defp manifest(%{revision: nil, service: service}), do: Service.public_manifest(service)
+  defp manifest(%{revision: revision}), do: revision.bundle.public_manifest
 
   defp carrier_openapi(%{method: "GET"} = conn, config) do
     document =
-      CarrierOpenAPI.document(Service.public_manifest(config.service),
+      CarrierOpenAPI.document(manifest(config),
         base_path: mount_path(conn),
         carriers: config.gateway_plug.carriers
       )
@@ -187,6 +322,8 @@ defmodule ExGIP.ServicePlug do
   end
 
   defp carrier_openapi(conn, _config), do: method_not_allowed(conn, "GET")
+
+  defp authenticate(conn, %{authorization: nil}, _dispatch), do: send_error(conn, :unavailable)
 
   defp authenticate(conn, config, dispatch) do
     if valid_origin?(conn, config.allowed_origins) do
@@ -202,7 +339,7 @@ defmodule ExGIP.ServicePlug do
   defp rest(%{method: "GET", path_info: ["api", "openapi.json"]} = conn, config, subject) do
     document =
       OpenAPI.document(
-        title(config.service),
+        title(config),
         Runtime.capabilities(config.runtime, subject),
         String.trim_trailing(mount_path(conn), "/") <> "/api"
       )
@@ -276,6 +413,8 @@ defmodule ExGIP.ServicePlug do
          {:ok, message, conn} <- read_json(conn, config, :mcp) do
       context = %{
         service: config.service,
+        service_identity: config.service_identity,
+        revision: config.revision && config.revision.number,
         capabilities: Runtime.capabilities(config.runtime, subject),
         adapter_options: endpoint.adapter_options,
         submit: &Runtime.submit(config.runtime, subject, &1, &2, &3, &4),
@@ -287,7 +426,7 @@ defmodule ExGIP.ServicePlug do
           adapter: endpoint.adapter,
           context: context,
           resolver: config.resolver,
-          server_info: %{"name" => title(config.service), "version" => "0.1.0"}
+          server_info: %{"name" => title(config), "version" => "0.1.0"}
         })
 
       if is_nil(reply),
@@ -404,9 +543,11 @@ defmodule ExGIP.ServicePlug do
 
   defp mount_path(conn), do: "/" <> Enum.join(conn.script_name, "/")
 
-  defp title(service),
+  defp title(%{revision: nil, service: service}),
     do:
       get_in(service.manifest() || %{}, ["identity", "name"]) || List.last(Module.split(service))
+
+  defp title(%{revision: revision}), do: revision.bundle.discovery.identity["name"]
 
   defp describe_interfaces(selections, mount) do
     prefix = String.trim_trailing(mount, "/")
@@ -451,6 +592,84 @@ defmodule ExGIP.ServicePlug do
       :error ->
         normalize_interfaces(declarations)
     end
+  end
+
+  defp revision_selections(%Revision{bundle: bundle}, opts) do
+    adapters = mcp_adapters(opts)
+
+    case Keyword.get(opts, :interfaces) do
+      nil -> bundle.interfaces
+      protocols -> Enum.filter(bundle.interfaces, &selected_protocol?(&1, protocols))
+    end
+    |> Enum.flat_map(&bind_interface(&1, adapters))
+    |> normalize_interfaces()
+  end
+
+  defp selected_protocol?({:rest, _}, protocols), do: :rest in protocols or :openapi in protocols
+  defp selected_protocol?({protocol, _}, protocols), do: protocol in protocols
+
+  defp bind_interface({:mcp, opts} = selection, adapters) do
+    case {opts[:mode], adapters[:kinetic]} do
+      {:standard, _} ->
+        [selection]
+
+      {:kinetic, nil} ->
+        []
+
+      {:kinetic, {adapter, options}} ->
+        [{:mcp, Keyword.merge(opts, adapter: adapter, adapter_options: options)}]
+
+      {:kinetic, adapter} ->
+        [{:mcp, Keyword.put(opts, :adapter, adapter)}]
+    end
+  end
+
+  defp bind_interface(selection, _adapters), do: [selection]
+
+  defp mcp_adapters(opts),
+    do: Keyword.get_lazy(opts, :mcp_adapters, fn -> declared_mcp_adapters(opts[:service]) end)
+
+  defp declared_mcp_adapters(nil), do: []
+
+  defp declared_mcp_adapters(service) do
+    for opts <- Keyword.get_values(Service.interfaces(service), :mcp),
+        opts[:mode] == :kinetic,
+        do: {:kinetic, {Keyword.fetch!(opts, :adapter), Keyword.get(opts, :adapter_options, [])}}
+  end
+
+  defp validate_dynamic_interfaces!(opts) do
+    allowed = [:gip, :rest, :openapi, :websocket, :mcp]
+
+    case Keyword.get(opts, :interfaces) do
+      nil ->
+        :ok
+
+      protocols when is_list(protocols) ->
+        unless Enum.all?(protocols, &(&1 in allowed)),
+          do: raise(ArgumentError, "dynamic :interfaces must list declared protocol names")
+
+      _ ->
+        raise ArgumentError, "dynamic :interfaces must list declared protocol names"
+    end
+  end
+
+  defp validate_mcp_adapters!(adapters) do
+    adapters = Keyword.validate!(adapters, [:kinetic])
+
+    Enum.each(adapters, fn {:kinetic, spec} ->
+      {adapter, opts} =
+        case spec do
+          {module, options} -> {module, options}
+          module -> {module, []}
+        end
+
+      unless is_atom(adapter) and not is_nil(adapter) and Keyword.keyword?(opts),
+        do: raise(ArgumentError, "Kinetic adapter must be a module with optional keyword options")
+
+      validate_adapter!(%{adapter: adapter})
+    end)
+
+    adapters
   end
 
   defp declared_interface(:openapi, declarations), do: declared_interface(:rest, declarations)

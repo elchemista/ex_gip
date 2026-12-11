@@ -14,6 +14,7 @@ defmodule ExGIP.MCP.HTTP do
   @versions [@latest, "2025-06-18", "2025-03-26"]
   @public_errors %{
     id_conflict: "This request ID is bound to different content.",
+    revision_conflict: "The service revision changed. Refresh discovery and try again.",
     retired_request: "Request history is no longer available.",
     unknown_request: "Request unavailable.",
     unknown_capability: "Capability unavailable.",

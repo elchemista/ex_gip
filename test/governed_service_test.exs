@@ -167,6 +167,33 @@ defmodule ExGIP.GovernedServiceTest do
     end
 
     assert {:ok, bundle} = Discovery.fetch(@origin, expected_identity: @origin, get: get)
+    refute Map.has_key?(bundle, :revision)
+
+    versioned_get = fn revisions ->
+      fn url ->
+        {:ok, body} = get.(url)
+
+        case Map.get(revisions, URI.parse(url).path, 3) do
+          nil -> {:ok, body}
+          revision -> {:ok, body, revision}
+        end
+      end
+    end
+
+    assert {:ok, %{revision: 3}} = Discovery.fetch(@origin, get: versioned_get.(%{}))
+
+    for revisions <- [
+          %{@manifest => 4},
+          %{URI.parse(visible["input"]).path => 4},
+          %{@manifest => nil},
+          %{Card.path() => nil}
+        ] do
+      assert {:error, :service_revision_changed} =
+               Discovery.fetch(@origin, get: versioned_get.(revisions))
+    end
+
+    assert {:error, :invalid_service_revision} =
+             Discovery.fetch(@origin, get: versioned_get.(%{Card.path() => 0}))
 
     assert Enum.sort(Enum.map(bundle.schemas, & &1["$id"])) ==
              Enum.sort([visible["input"], visible["output"]])
@@ -371,6 +398,29 @@ defmodule ExGIP.GovernedServiceTest do
     assert {:error, {:connection, _}} = Discovery.fetch(url)
     assert {:ok, bundle} = Discovery.fetch(url, transport_opts: tls)
     assert length(bundle.schemas) == 2
+
+    marker = :atomics.new(1, [])
+
+    {versioned, versioned_tls} =
+      https_server(fn conn ->
+        header =
+          case :atomics.get(marker, 1) do
+            0 -> "7"
+            1 -> "7, 8"
+            2 -> "unset"
+          end
+
+        conn |> Plug.Conn.put_resp_header("x-gip-service-revision", header) |> handler.()
+      end)
+
+    assert {:ok, %{revision: 7}} = Discovery.fetch(versioned, transport_opts: versioned_tls)
+
+    for malformed <- [1, 2] do
+      :ok = :atomics.put(marker, 1, malformed)
+
+      assert {:error, :invalid_service_revision} =
+               Discovery.fetch(versioned, transport_opts: versioned_tls)
+    end
 
     assert {:error, :response_too_large} =
              Discovery.fetch(url, transport_opts: tls, max_document_bytes: 16)

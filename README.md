@@ -147,6 +147,19 @@ mix gip.export Beta.Service --output priv/gip/beta
 mix gip.check Beta.Service --output priv/gip/beta
 ```
 
+## Publish a service revision at runtime
+
+Start a registry with your node to publish capabilities and interfaces from
+versioned definitions. The DSL can supply the initial definition, and the
+registry accepts authorized changes while the gateway runs.
+
+```sh
+mix run examples/runtime_service.exs
+```
+
+The demo publishes a new Animalia contract and completes a waiting request
+with its original version. [Guida ai servizi dinamici](guides/servizi-dinamici.md)
+
 ## Implement a behaviour
 
 | What you want to supply | Contract | Guide |

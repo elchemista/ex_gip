@@ -18,7 +18,7 @@ defmodule ExGIP.WebSocket do
   @spec handle_in({binary(), keyword()}, ExGIP.Plug.config()) :: WebSock.handle_result()
   def handle_in({packet, [opcode: :text]}, config)
       when byte_size(packet) <= config.max_packet_bytes do
-    {_status, body} = Response.dispatch(config.gateway, packet)
+    {_status, body} = Response.dispatch(config.gateway, packet, :websocket)
     {:push, {:text, body}, config}
   end
 

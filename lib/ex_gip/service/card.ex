@@ -2,6 +2,7 @@ defmodule ExGIP.Service.Card do
   @moduledoc "Generates and validates the optional GIP Service Card discovery profile."
 
   alias ExGIP.{Contract, Service, ServicePlug}
+  alias ExGIP.Service.Revision
 
   @schema_path Path.expand("../../../priv/profiles/service/service-card.schema.json", __DIR__)
   @external_resource @schema_path
@@ -18,17 +19,36 @@ defmodule ExGIP.Service.Card do
           | {:manifest, String.t()}
           | {:type, String.t()}
           | {:governance, ExGIP.document()}
+          | {:service_options, [ServicePlug.option()]}
 
   @doc """
   Builds a card from the service's public catalog and deployed interfaces.
 
   Set `:mount` to the actual ServicePlug prefix or supply the complete list of
   public `:interfaces`. Set `:manifest` for a deployment that serves the manifest
-  separately or whose card advertises no public capabilities. Raises
-  `ArgumentError` for a document that fails the Service Card profile.
+  separately or whose static card advertises no public capabilities.
+
+  Pass a registry revision to build a card for a dynamic service. Set
+  `:service_options` to the same interface selection used by the dynamic
+  ServicePlug. Raises `ArgumentError` for a document that fails the Service
+  Card profile.
   """
-  @spec build(module(), [option()]) :: ExGIP.document()
-  def build(service, opts \\ []) do
+  @spec build(module() | Revision.t(), [option()]) :: ExGIP.document()
+  def build(service, opts \\ [])
+
+  def build(%Revision{bundle: bundle} = revision, opts) do
+    mount = Keyword.get(opts, :mount, "/")
+
+    interfaces =
+      Keyword.get_lazy(opts, :interfaces, fn ->
+        ServicePlug.revision_interfaces(revision, Keyword.get(opts, :service_options, []), mount)
+      end)
+
+    opts = Keyword.put_new(opts, :manifest, manifest_path(mount))
+    build_card(bundle.discovery, bundle.discovery.identity, interfaces, mount, opts)
+  end
+
+  def build(service, opts) do
     metadata = Service.discovery(service)
     mount = Keyword.get(opts, :mount, "/")
 
@@ -41,6 +61,10 @@ defmodule ExGIP.Service.Card do
         ServicePlug.interfaces([service: service], mount)
       end)
 
+    build_card(metadata, identity, interfaces, mount, opts)
+  end
+
+  defp build_card(metadata, identity, interfaces, mount, opts) do
     capabilities =
       for cap <- metadata.catalog, cap.visibility == :public do
         %{"id" => cap.id, "version" => cap.version, "description" => cap.description}
@@ -72,13 +96,15 @@ defmodule ExGIP.Service.Card do
         url
 
       :error when capabilities != [] ->
-        String.trim_trailing(mount, "/") <> "/.well-known/gip-manifest"
+        manifest_path(mount)
 
       :error ->
         raise ArgumentError,
               "a Service Card with no public capabilities needs an explicit manifest URL"
     end
   end
+
+  defp manifest_path(mount), do: String.trim_trailing(mount, "/") <> "/.well-known/gip-manifest"
 
   @doc "Validates a card against the offline GIP schema and capability identity constraints."
   @spec validate(term()) :: :ok | {:error, :invalid_service_card}

@@ -1,6 +1,7 @@
 defmodule ExGIP.Interaction do
   @moduledoc false
   alias ExGIP.{Contract, Governance, Journal, Request, Store, Wire}
+  alias ExGIP.Service.Activation
 
   @open ~w(received needs_information awaiting_approval admitted)
   @review ~w(needs_information awaiting_approval alternative declined expired admitted)
@@ -54,9 +55,22 @@ defmodule ExGIP.Interaction do
     with :ok <- Contract.validate(s.schemas, Contract.core("request"), r),
          {:ok, binding} <- bind_request(s, key, raw) do
       case binding do
-        :new -> record(s, r, raw, 1, "received")
+        :new -> record_intake(s, r, raw)
         :existing -> {:ok, JSON.decode!(Store.latest(s.store, key))}
       end
+    end
+  end
+
+  defp record_intake(state, request, raw) do
+    reference = request["capability"]
+
+    case Activation.intake_reason(state, reference) do
+      nil ->
+        record(state, request, raw, 1, "received", Activation.receipt_reason(state, reference))
+
+      reason ->
+        with {:ok, _} <- record(state, request, raw, 1, "received"),
+             do: record(state, request, raw, 2, "declined", reason)
     end
   end
 
@@ -133,7 +147,7 @@ defmodule ExGIP.Interaction do
   defp advance_open(state, raw, %{"status" => previous_status} = previous)
        when previous_status in @open do
     request = JSON.decode!(raw)
-    {status, reason} = Governance.evaluate(state, request, raw)
+    {status, reason} = evaluate_intake(state, request, raw, previous)
     sequence = previous["sequence"] + 1
 
     cond do
@@ -153,12 +167,26 @@ defmodule ExGIP.Interaction do
 
   defp advance_open(_, _, previous), do: {:ok, previous}
 
+  # A receipt signed before activation could have referred to a version that did not exist.
+  defp evaluate_intake(state, request, raw, %{"status" => "received"} = receipt) do
+    reference = request["capability"]
+
+    state =
+      if is_nil(receipt["reason"]) and Activation.introduced_after_bootstrap?(state, reference),
+        do: update_in(state.caps, &Map.delete(&1, reference)),
+        else: state
+
+    Governance.evaluate(state, request, raw)
+  end
+
+  defp evaluate_intake(state, request, raw, _), do: Governance.evaluate(state, request, raw)
+
   defp execute(s, r, raw, seq) do
     resources = s.store |> Store.resources() |> JSON.decode!()
 
     cap = s.caps[r["capability"]]
 
-    case s.adapter.execute(r, resources, s.context) do
+    case Activation.execute(s, r, resources) do
       {:ok, output, next} when is_map(next) ->
         with {:ok, output} <- validated_output(s.schemas, cap["output"], output),
              {:ok, staged} <- staged_resources(cap["governance"]["effects"], resources, next) do

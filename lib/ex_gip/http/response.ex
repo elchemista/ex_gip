@@ -14,6 +14,7 @@ defmodule ExGIP.HTTP.Response do
     unauthenticated_or_misaddressed: 401,
     expired_fetch: 401,
     disclosure_denied: 403,
+    carrier_disabled: 404,
     unknown_request: 404,
     unknown_event: 404,
     id_conflict: 409,
@@ -31,16 +32,23 @@ defmodule ExGIP.HTTP.Response do
   }
 
   @spec dispatch(GenServer.server(), binary()) :: {pos_integer(), binary()}
-  def dispatch(gateway, serialized) do
-    case call_gateway(fn -> ExGIP.dispatch(gateway, serialized) end) do
+  @spec dispatch(GenServer.server(), binary(), :gip | :websocket | nil) ::
+          {pos_integer(), binary()}
+  def dispatch(gateway, serialized, carrier \\ nil) do
+    case call_gateway(fn -> dispatch_packet(gateway, serialized, carrier) end) do
       {:ok, :accepted} -> {202, @accepted}
       {:ok, packet} -> {200, packet}
       {:error, reason} -> error(reason)
     end
   end
 
-  @spec manifest(GenServer.server()) :: ExGIP.result(map())
-  def manifest(gateway), do: call_gateway(fn -> ExGIP.published_manifest(gateway) end)
+  defp dispatch_packet(gateway, serialized, nil), do: ExGIP.dispatch(gateway, serialized)
+
+  defp dispatch_packet(gateway, serialized, carrier),
+    do: ExGIP.dispatch(gateway, serialized, carrier)
+
+  @spec discovery(GenServer.server()) :: ExGIP.result(map())
+  def discovery(gateway), do: call_gateway(fn -> {:ok, ExGIP.carrier_discovery(gateway)} end)
 
   defp call_gateway(function) do
     function.()
