@@ -141,6 +141,10 @@ defmodule ExGIP.RuntimeServiceGatewayTest do
     assert {:ok, %Revision{number: 2}} = publish(ctx, draft, 1)
     assert [%{id: "reports.file", version: "2.0"}] = Runtime.capabilities(ctx.runtime, "alice")
     assert {:ok, %{"capabilities" => [%{"version" => "2.0"}]}} = ExGIP.manifest(ctx.gateway)
+    assert :request = ExGIP.interaction_kind(ctx.gateway, @owner, @reference)
+    assert :request = ExGIP.interaction_kind(ctx.gateway, @owner, "reports.file@2.0")
+    assert nil == ExGIP.interaction_kind(ctx.gateway, @owner, "reports.file@3.0")
+    assert nil == ExGIP.interaction_kind(ctx.gateway, @peer, @reference)
     assert {:error, :unknown_capability} = submit(ctx, "1.0", @input, "new-old")
     assert {:error, :invalid_contract} = submit(ctx, "2.0", @input, "invalid-new")
 

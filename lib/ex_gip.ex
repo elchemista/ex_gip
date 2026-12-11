@@ -156,6 +156,19 @@ defmodule ExGIP do
   @spec published_manifest(gateway()) :: result(document())
   def published_manifest(server), do: GenServer.call(server, :published_manifest)
 
+  @doc """
+  Returns the interaction kind for a pinned capability reference.
+
+  For the gateway's own domain, lookup includes retired and revoked versions
+  retained to handle signed retries. The gateway still evaluates each request
+  against its active governance. For another domain, lookup uses locally
+  imported contracts. A Pulse host can use this function to implement its
+  `:interaction` callback with the destination domain fixed by the connection.
+  """
+  @spec interaction_kind(gateway(), identity(), String.t()) :: :query | :request | nil
+  def interaction_kind(server, domain, reference),
+    do: GenServer.call(server, {:interaction_kind, domain, reference})
+
   @doc false
   @spec carrier_discovery(gateway()) :: %{
           manifest: document() | nil,
@@ -265,6 +278,19 @@ defmodule ExGIP do
   def handle_call(:published_manifest, _from, state) do
     manifest = state.published_manifest
     {:reply, if(manifest, do: {:ok, manifest}, else: {:error, :unknown_manifest}), state}
+  end
+
+  def handle_call({:interaction_kind, domain, reference}, _from, state) do
+    contracts = if domain == state.owner, do: state.caps, else: state.directory[domain]
+
+    kind =
+      case get_in(contracts, [reference, "interaction"]) do
+        "query" -> :query
+        "request" -> :request
+        nil -> nil
+      end
+
+    {:reply, kind, state}
   end
 
   def handle_call(:carrier_discovery, _from, state) do

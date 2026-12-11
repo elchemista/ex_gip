@@ -157,3 +157,7 @@ Con `binding_adapters: %{"gip" => Animalia.VeterinaryHandoff}` puoi registrare u
 Il registro in memoria usa ETS. Il `File` store conserva revisioni e audit in JSON e supporta un nodo BEAM scrittore. In produzione, metti la directory su un volume persistente. Puoi implementare `ExGIP.Service.Store` su un database con aggiornamento condizionale della revisione. Conserva separatamente anche il journal di ExGIP se vuoi riprendere le richieste dopo il riavvio, per esempio con l’opzione `database:` per SQLite. Le bozze aperte sono temporanee. Al riavvio il nodo ricarica le pubblicazioni con i relativi contratti e registra nuovamente gli handler fidati dalla configurazione dell’applicazione.
 
 Se attivi il registro in un nodo esistente, parti dalla definizione che il gateway ha usato per le richieste già nel journal. Pubblica le nuove versioni dopo l’avvio del registro, quando ExGIP può registrare la revisione delle nuove richieste.
+
+## Prova i bridge Kinetic e Pulse
+
+La suite facoltativa in `integration/runtime_bridges` usa i bridge reali e verifica che la nuova revisione arrivi a discovery, REST e MCP. Prova anche i retry Pulse con versioni ritirate, gli esiti firmati e la revoca dopo l’ammissione. Il README della suite spiega come collegare il resolver storico di Pulse e come validare il dizionario Kinetic prima di pubblicare.

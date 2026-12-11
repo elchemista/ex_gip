@@ -49,8 +49,9 @@ defmodule ExGIP.Service.Discovery do
   Return `{:ok, bytes, revision}` from a custom binding to include revision
   metadata. If the documents have different revisions or only some report a
   revision, discovery returns `{:error, :service_revision_changed}`. Fetch a
-  fresh bundle to read the new publication. Services that omit all revision
-  markers can still be imported.
+  fresh bundle to read the new publication. If a versioned manifest or schema
+  returns 404, discovery checks the Card again to detect a withdrawal during
+  the fetch. Services that omit all revision markers can still be imported.
   """
   @spec fetch(String.t(), [option()]) :: {:ok, bundle()} | {:error, term()}
   def fetch(origin, opts \\ []) do
@@ -122,9 +123,27 @@ defmodule ExGIP.Service.Discovery do
 
   defp document_at_revision(origin, reference, revision, opts) do
     case document(origin, reference, opts) do
-      {:ok, document, ^revision} -> {:ok, document}
-      {:ok, _, _} -> {:error, :service_revision_changed}
-      error -> error
+      {:ok, document, ^revision} ->
+        {:ok, document}
+
+      {:ok, _, _} ->
+        {:error, :service_revision_changed}
+
+      {:error, {:http_status, 404}} = error when not is_nil(revision) ->
+        check_withdrawal(origin, revision, opts, error)
+
+      error ->
+        error
+    end
+  end
+
+  defp check_withdrawal(origin, revision, opts, error) do
+    with {:ok, card, current} when is_integer(current) and current != revision <-
+           document(origin, Card.path(), opts),
+         :ok <- Card.validate(card) do
+      {:error, :service_revision_changed}
+    else
+      _ -> error
     end
   end
 
