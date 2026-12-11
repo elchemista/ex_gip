@@ -11,11 +11,18 @@ defmodule ExGIP.Node do
 
   use Supervisor
 
-  alias ExGIP.{Bundle, HTTP, Worker}
+  alias ExGIP.{Bundle, HTTP, Service, Worker}
 
+  @typedoc "A service module with optional overrides for one supervised deployment."
   @type options :: module() | {module(), keyword()}
 
-  @doc "Starts the service gateway and its configured OTP children."
+  @doc """
+  Starts the service gateway and its configured listener and inbox worker.
+
+  Deployment options supply the signing seed, governance adapter and peer keys.
+  Pin contracts under `:imports` using service modules, offline directories or
+  bundles returned by `ExGIP.Service.Discovery.fetch/2`.
+  """
   @spec start_link(options()) :: Supervisor.on_start()
   def start_link(arg), do: Supervisor.start_link(__MODULE__, arg)
 
@@ -28,12 +35,15 @@ defmodule ExGIP.Node do
     %{id: {__MODULE__, name}, start: {:erlang, :apply, [start, []]}, type: :supervisor}
   end
 
+  @doc false
   @impl true
+  @spec init(options()) :: {:ok, {Supervisor.sup_flags(), [Supervisor.child_spec()]}}
   def init(arg) do
     {service, options} = configuration(arg)
     name = Keyword.get(options, :name, service)
     local = service_bundle!(service)
-    bundles = [local | Enum.map(Keyword.get(options, :imports, []), &import!/1)]
+    owner = service.identity()
+    bundles = [local | Enum.map(Keyword.get(options, :imports, []), &import!(&1, owner))]
 
     gateway_options =
       options
@@ -42,7 +52,8 @@ defmodule ExGIP.Node do
       |> Keyword.put_new(:peers, %{})
       |> Keyword.merge(
         name: name,
-        owner: service.identity(),
+        owner: owner,
+        published_manifest: Service.public_manifest(service),
         manifests: bundles |> Enum.map(& &1.manifest) |> Enum.reject(&is_nil/1) |> Enum.uniq(),
         payload_schemas: bundles |> Enum.flat_map(& &1.schemas) |> Enum.uniq()
       )
@@ -72,7 +83,7 @@ defmodule ExGIP.Node do
     end
   end
 
-  defp import!({:directory, path}) when is_binary(path) do
+  defp import!({:directory, path}, _owner) when is_binary(path) do
     case Bundle.load(path) do
       {:ok, bundle} ->
         bundle
@@ -82,7 +93,14 @@ defmodule ExGIP.Node do
     end
   end
 
-  defp import!(module) when is_atom(module), do: service_bundle!(module)
+  defp import!(module, _owner) when is_atom(module), do: service_bundle!(module)
+
+  defp import!(%{manifest: %{"identity" => %{"id" => owner}}}, owner),
+    do: raise(ArgumentError, "a remote bundle cannot use the local GIP identity")
+
+  defp import!(%{manifest: manifest, schemas: schemas}, _owner)
+       when is_map(manifest) and is_list(schemas),
+       do: %{manifest: manifest, schemas: schemas}
 
   defp check_policy!(adapter) do
     with {:module, ^adapter} <- Code.ensure_loaded(adapter),

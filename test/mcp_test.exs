@@ -141,6 +141,35 @@ defmodule ExGIP.MCPTest do
              MCP.handle(state, call(4, "budget", %{}))
   end
 
+  test "publishes a result schema and validates the JSON object a caller will receive" do
+    output_schema = %{
+      "type" => "object",
+      "properties" => %{"accepted" => %{"type" => "boolean"}},
+      "required" => ["accepted"]
+    }
+
+    options = [name: "result", description: "Check the result", input_schema: @object]
+
+    tool =
+      Tool.new(
+        options ++ [output_schema: output_schema, handler: fn _ -> {:ok, %{accepted: true}} end]
+      )
+
+    assert Tool.describe(tool)["outputSchema"] == output_schema
+
+    assert %{"structuredContent" => %{"accepted" => true}} = Tool.call(tool, %{})
+
+    duplicate =
+      Tool.new(options ++ [handler: fn _ -> {:ok, %{"accepted" => true, accepted: false}} end])
+
+    assert %{"isError" => true} = result = Tool.call(duplicate, %{})
+    refute Map.has_key?(result, "structuredContent")
+
+    assert_raise ArgumentError, ~r/object schema for MCP tool output/, fn ->
+      Tool.new(options ++ [output_schema: %{"type" => "array"}, handler: &{:ok, &1}])
+    end
+  end
+
   test "stdio device loop emits one JSON line per request and handles CRLF" do
     lines = [
       initialize("2025-11-25"),

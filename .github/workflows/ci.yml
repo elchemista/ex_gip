@@ -57,6 +57,8 @@ jobs:
           mix run examples/declarative.exs --websocket
           mix run examples/federation.exs
           mix run examples/http_websocket.exs
+          mix run examples/governed_service.exs
+          mix run examples/a2a.exs
 
       - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
         with:
@@ -65,6 +67,9 @@ jobs:
 
       - name: Run the MCP stdio demo with the Python SDK
         run: uv run examples/mcp_client.py
+
+      - name: Run the MCP Streamable HTTP demo with the Python SDK
+        run: uv run examples/governed_service_client.py
 
   minimum-runtime:
     name: Elixir 1.18 compatibility
@@ -112,8 +117,11 @@ jobs:
           elixir-version: '1.20.4'
           otp-version: '29'
 
-      - name: Fetch dependencies, test and run the demo
+      - name: Fetch dependencies, check style and types, test and run the demo
         run: |
           mix deps.get
+          mix format --check-formatted
+          mix credo --strict
+          mix dialyzer
           mix test --warnings-as-errors
           mix run demo.exs

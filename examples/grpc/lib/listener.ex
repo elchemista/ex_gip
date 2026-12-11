@@ -5,7 +5,9 @@ defmodule ExGIP.GRPCExample.Server do
   alias ExGIP.GRPCExample.RPC.Request
   alias ExGIP.GRPCExample.Transport
 
-  @spec exchange(Request.t(), GRPC.Server.Stream.t()) :: :noreply
+  @typep server_stream :: %GRPC.Server.Stream{}
+
+  @spec exchange(Request.t(), server_stream()) :: :noreply
   def exchange(request, stream) do
     request
     |> GRPC.Stream.unary(materializer: stream)

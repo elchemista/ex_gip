@@ -49,7 +49,7 @@ defmodule ExGIP.Interaction do
   defp verify(_, _), do: {:error, :invalid_packet}
 
   defp receive_request(s, r, raw) do
-    key = key(r)
+    key = journal_key(s, r)
 
     with :ok <- Contract.validate(s.schemas, Contract.core("request"), r),
          {:ok, binding} <- bind_request(s, key, raw) do
@@ -57,6 +57,22 @@ defmodule ExGIP.Interaction do
         :new -> record(s, r, raw, 1, "received")
         :existing -> {:ok, JSON.decode!(Store.latest(s.store, key))}
       end
+    end
+  end
+
+  @doc false
+  @spec receive_local(map(), ExGIP.Store.key(), ExGIP.document()) ::
+          ExGIP.result(ExGIP.document())
+  def receive_local(state, key, request) do
+    with {:ok, raw, request} <- Wire.encode_object(request),
+         :ok <- Journal.document(state.limits, raw) do
+      receive_request(Map.put(state, :local_service_key, key), request, raw)
+    else
+      {:error, reason} when reason in [:invalid_json, :duplicate_key] ->
+        {:error, :invalid_contract}
+
+      error ->
+        error
     end
   end
 
@@ -104,6 +120,12 @@ defmodule ExGIP.Interaction do
 
       raw ->
         previous = state.store |> Store.latest(key) |> JSON.decode!()
+
+        state =
+          if String.starts_with?(sender, "local-service:"),
+            do: Map.put(state, :local_service_key, key),
+            else: state
+
         advance_open(state, raw, previous)
     end
   end
@@ -138,15 +160,11 @@ defmodule ExGIP.Interaction do
 
     case s.adapter.execute(r, resources, s.context) do
       {:ok, output, next} when is_map(next) ->
-        cond do
-          not is_map(output) or Contract.validate(s.schemas, cap["output"], output) != :ok ->
-            record(s, r, raw, seq, "failed", "invalid_output")
-
-          cap["governance"]["effects"] == [] and resources !== next ->
-            record(s, r, raw, seq, "failed", "undeclared_effect")
-
-          true ->
-            commit_output(s, r, raw, seq, output, resources, next)
+        with {:ok, output} <- validated_output(s.schemas, cap["output"], output),
+             {:ok, staged} <- staged_resources(cap["governance"]["effects"], resources, next) do
+          commit_output(s, r, raw, seq, output, staged)
+        else
+          {:error, reason} -> record(s, r, raw, seq, "failed", reason)
         end
 
       {:error, _} ->
@@ -157,10 +175,29 @@ defmodule ExGIP.Interaction do
     end
   end
 
-  defp commit_output(s, r, raw, seq, output, resources, next) do
+  defp validated_output(schemas, schema, output) do
+    with {:ok, _bytes, document} <- Wire.encode_object(output),
+         :ok <- Contract.validate(schemas, schema, document) do
+      {:ok, document}
+    else
+      _ -> {:error, "invalid_output"}
+    end
+  end
+
+  defp staged_resources(_effects, resources, resources), do: {:ok, nil}
+  defp staged_resources([], _resources, _next), do: {:error, "undeclared_effect"}
+
+  defp staged_resources(_effects, _resources, next) do
+    case Wire.encode_object(next) do
+      {:ok, bytes, _document} -> {:ok, bytes}
+      {:error, _reason} -> {:error, "invalid_handler_result"}
+    end
+  end
+
+  defp commit_output(s, r, raw, seq, output, staged) do
     case record(s, r, raw, seq, "completed", nil, output) do
-      {:ok, _} = success ->
-        if resources !== next, do: Store.put_resources(s.store, JSON.encode!(next))
+      {:ok, _} = success when is_binary(staged) ->
+        :ok = Store.put_resources(s.store, staged)
         success
 
       {:error, :document_too_large} ->
@@ -193,12 +230,14 @@ defmodule ExGIP.Interaction do
 
     with :ok <- Journal.document(s.limits, bytes),
          :ok <- Contract.validate(s.schemas, Contract.core("outcome"), event) do
-      append(s, key(r), event, bytes)
+      append(s, journal_key(s, r), event, bytes)
     end
   end
 
   @spec send_event(map(), ExGIP.identity(), String.t(), pos_integer()) ::
           ExGIP.result(Wire.packet())
+  def send_event(_state, "local-service:" <> _principal, _id, _seq), do: {:error, :unknown_event}
+
   def send_event(s, peer, id, seq) do
     case Store.event(s.store, [peer, s.owner, id], seq) do
       nil -> {:error, :unknown_event}
@@ -279,6 +318,9 @@ defmodule ExGIP.Interaction do
   end
 
   defp key(r), do: [r["from"], r["to"], r["id"]]
+
+  defp journal_key(state, request),
+    do: Map.get_lazy(state, :local_service_key, fn -> key(request) end)
 
   defp lookup(s, r) do
     case get_in(s.directory, [r["to"], r["capability"]]) do

@@ -36,8 +36,8 @@ defmodule ExGIP.Wire do
     end
   end
 
-  @doc "Decodes a JSON object and rejects duplicate member names at any depth."
-  @spec decode(binary()) :: ExGIP.result(ExGIP.document())
+  @doc "Decodes one UTF-8 JSON object, rejecting trailing content and duplicate member names."
+  @spec decode(binary()) :: {:ok, ExGIP.document()} | {:error, :invalid_json | :duplicate_key}
   def decode(bytes) when is_binary(bytes) do
     push = fn key, value, map ->
       if Map.has_key?(map, key), do: throw(:duplicate_key)
@@ -60,6 +60,31 @@ defmodule ExGIP.Wire do
   catch
     :duplicate_key -> {:error, :duplicate_key}
   end
+
+  @doc """
+  Encodes a value as a JSON object and returns the exact bytes and string-keyed document.
+
+  Use the decoded object when validating application data that may contain atom
+  keys. The function rejects duplicate keys after conversion and values that
+  cannot be represented as a UTF-8 JSON object.
+  """
+  @spec encode_object(term()) ::
+          {:ok, binary(), ExGIP.document()} | {:error, :invalid_json | :duplicate_key}
+  def encode_object(value) when is_map(value) do
+    bytes = JSON.encode!(value)
+    with {:ok, object} <- decode(bytes), do: {:ok, bytes, object}
+  rescue
+    _ in [ArgumentError, Protocol.UndefinedError] ->
+      {:error, :invalid_json}
+
+    error in ErlangError ->
+      case error.original do
+        {:invalid_byte, _} -> {:error, :invalid_json}
+        _ -> reraise error, __STACKTRACE__
+      end
+  end
+
+  def encode_object(_), do: {:error, :invalid_json}
 
   @doc "Verifies the signature against the pinned sender key and signed destination."
   @spec verify(packet(), ExGIP.identity(), %{ExGIP.identity() => binary()}) ::

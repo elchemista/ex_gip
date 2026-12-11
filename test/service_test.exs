@@ -293,6 +293,23 @@ defmodule ExGIP.ServiceTest do
     end
   end
 
+  test "public contracts cannot depend on private payload schemas" do
+    assert_raise CompileError,
+                 ~r/public payload schemas must resolve within the public catalog/,
+                 fn ->
+                   compile("""
+                   capability "capacity.internal" do
+                     visibility :private
+                     input %{type: "object"}
+                   end
+
+                   capability "capacity.search" do
+                     input %{"$ref" => "https://invalid.example/schemas/capacity.internal/1.0/input.schema.json"}
+                   end
+                   """)
+                 end
+  end
+
   defp compile(body) do
     Code.compile_string("""
     defmodule ExGIP.ServiceTest.Invalid do

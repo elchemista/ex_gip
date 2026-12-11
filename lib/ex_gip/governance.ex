@@ -10,7 +10,13 @@ defmodule ExGIP.Governance do
 
   @doc "Authorizes a specific outgoing request, event retrieval or outcome."
   @callback disclose?(ExGIP.document(), term()) :: boolean()
-  @doc "Stages the outcome and new local resources. Keep I/O outside this transaction."
+  @doc """
+  Stages the outcome and new local resources for an admitted request.
+
+  Return JSON objects for the output and resources. The gateway validates the
+  serialized output against the capability schema and commits both objects in
+  the same transaction. Keep external I/O outside this callback.
+  """
   @callback execute(ExGIP.document(), map(), term()) ::
               {:ok, ExGIP.document(), map()} | {:error, atom()}
   @doc "Supplies current local review facts when an operator has not installed a durable review."
@@ -67,7 +73,7 @@ defmodule ExGIP.Governance do
          true <- request["to"] == state.owner and valid_review?(state.schemas, facts),
          :ok <- review_key(state, request, raw),
          {:ok, expires_at, 0} <- DateTime.from_iso8601(request["expires_at"]),
-         bytes = JSON.encode!(facts),
+         {:ok, bytes} <- encode_review(facts),
          :ok <- Journal.document(state.limits, bytes) do
       Journal.store_review(
         state.store,
@@ -82,8 +88,20 @@ defmodule ExGIP.Governance do
     end
   end
 
+  defp encode_review(facts) do
+    case Wire.encode_object(facts) do
+      {:ok, bytes, _document} -> {:ok, bytes}
+      {:error, _reason} -> {:error, :invalid_review}
+    end
+  end
+
   defp review_key(state, request, raw) do
-    case Store.request(state.store, [request["from"], request["to"], request["id"]]) do
+    key =
+      Map.get_lazy(state, :local_service_key, fn ->
+        [request["from"], request["to"], request["id"]]
+      end)
+
+    case Store.request(state.store, key) do
       :pruned -> {:error, :retired_request}
       nil -> :ok
       ^raw -> :ok

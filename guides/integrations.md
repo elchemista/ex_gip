@@ -55,6 +55,51 @@ and submits a read-only query via the registered tools. It retrieves the
 verified completion through a separate status tool.
 [Register a governed MCP tool](mcp.md) · [Elixir example](../examples/mcp.exs)
 
+```sh
+uv run examples/governed_service_client.py
+```
+
+The SDK can also start the Animalia demo and use MCP Streamable HTTP to
+list its tools, submit a report and poll the same request ID. The demo
+supplies the operator approval through the server's local terminal input.
+[Python HTTP example](../examples/governed_service_client.py)
+
+## A2A
+
+```sh
+mix run examples/a2a.exs
+```
+
+The demo runs a loopback HTTP endpoint with the GIP extension. It verifies
+that the host rejects an unknown credential, sends a signed proposal through
+`SendMessage`, reads the signed receipt and completion, and retries the same
+request. [Runnable example](../examples/a2a.exs)
+
+An A2A 1.0 host can advertise `ExGIP.A2A.extension/0` in its Agent Card and
+delegate the negotiated JSON-RPC `SendMessage` request after authenticating the
+connection. Pass a callback that resolves the host's verified request context
+to a configured GIP peer identity. The receiver checks the identity against
+the packet sender and verifies the native GIP signature and destination.
+[A2A 1.0.1 JSON-RPC binding](https://a2a-protocol.org/v1.0.1/specification/#9-json-rpc-protocol-binding)
+
+```elixir
+ExGIP.A2A.dispatch(Animalia.Service, rpc_request, host_context,
+  authenticate: &Animalia.A2A.verified_peer/1
+)
+```
+
+In the calling gateway's route, configure
+`transport: {ExGIP.Transport.A2A, send: &Animalia.A2A.send_rpc/1}`.
+The application's `send_rpc/1` sends the JSON-RPC request with the negotiated
+`A2A-Version`, `A2A-Extensions` and credentials, and returns
+`{:ok, response_map}` or `{:error, reason}`. Set `:tenant` in the transport
+options when the Agent Interface declares one.
+
+Each GIP exchange returns an A2A Message with an intake acknowledgement or
+an exact signed observation. Existing caller handles verify and retrieve
+outcomes through the same carrier. A2A task orchestration belongs to the host.
+[GIP A2A profile](https://github.com/elchemista/gip/tree/main/profiles/a2a)
+
 ## Spectre
 
 ```sh
