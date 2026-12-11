@@ -143,14 +143,20 @@ defmodule ExGIP.Store.SQLite do
   @doc "Returns a sorted page of inbound interactions awaiting a local operation."
   @impl true
   @spec pending(connection(), ExGIP.identity(), Handle.t() | nil, pos_integer()) :: [Handle.t()]
-  def pending(db, owner, cursor, limit) do
+  def pending(db, owner, cursor, limit), do: page(db, owner, cursor, limit, @open_list)
+
+  @impl true
+  @spec uncertain(connection(), ExGIP.identity(), Handle.t() | nil, pos_integer()) :: [Handle.t()]
+  def uncertain(db, owner, cursor, limit), do: page(db, owner, cursor, limit, "'uncertain'")
+
+  defp page(db, owner, cursor, limit, statuses) do
     {peer, id} = if cursor, do: {cursor.peer, cursor.id}, else: {"", ""}
 
     db
     |> query(
       """
       SELECT sender, request_id FROM store_projection
-      WHERE recipient=? AND (sender,request_id)>(?,?) AND status IN (#{@open_list})
+      WHERE recipient=? AND (sender,request_id)>(?,?) AND status IN (#{statuses})
       ORDER BY sender,request_id LIMIT ?
       """,
       [owner, peer, id, limit]
@@ -394,6 +400,8 @@ defmodule ExGIP.Store.SQLite do
         sender TEXT NOT NULL, recipient TEXT NOT NULL, request_id TEXT NOT NULL,
         status TEXT NOT NULL, terminal_at INTEGER,
         PRIMARY KEY(sender,recipient,request_id)) WITHOUT ROWID;
+      CREATE INDEX IF NOT EXISTS store_uncertain ON store_projection
+        (recipient,sender,request_id) WHERE status IN ('uncertain');
       CREATE INDEX IF NOT EXISTS store_pending ON store_projection
         (recipient,sender,request_id) WHERE status IN (#{@open_list});
       CREATE INDEX IF NOT EXISTS store_terminal ON store_projection

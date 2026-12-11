@@ -98,6 +98,7 @@ defmodule ExGIP.StorageLifecycleTest do
 
     assert {:ok, 1} = ExGIP.prune(beta, before: @now)
     assert %{requests: 1, events: 0, reviews: 0, tombstones: 1} = ExGIP.store_stats(beta)
+    assert %{requests: %{remaining: 0, status: :full}, tombstones: 1} = ExGIP.capacity(beta)
     assert {:error, :unknown_event} = ExGIP.dispatch(beta, Wire.pack(pre_prune_query))
     assert {:error, :unknown_event} = ExGIP.send_event(beta, @alpha, handle.id, 3)
     assert {:error, {:delivery_failed, ^handle, :retired_request}} = Client.retry(client, handle)

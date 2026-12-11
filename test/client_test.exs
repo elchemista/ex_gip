@@ -71,6 +71,85 @@ defmodule ExGIP.ClientTest do
     ExGIP.put_review(beta, Request.encode(proposal), %{facts | "evidence" => [evidence]})
   end
 
+  defmodule External do
+    @behaviour ExGIP.Governance
+    @impl true
+    defdelegate disclose?(doc, context), to: ExGIP.Example
+    @impl true
+    def execute(_, _, _), do: :external
+  end
+
+  test "verified receipt survives a lost ack and rejects a different body", c do
+    request = proposal("receipt")
+    assert {:error, :unknown_request} = Client.delivery_receipt(c.client, request)
+    assert {:ok, _} = Client.submit(c.client, request)
+
+    assert {:ok, %{"status" => "received", "sequence" => 1} = receipt} =
+             Client.delivery_receipt(c.client, request)
+
+    offline = Client.new(c.alpha, {Scripted, fn _ -> flunk("already verified") end})
+    assert {:ok, ^receipt} = Client.delivery_receipt(offline, request)
+
+    assert {:error, :receipt_mismatch} =
+             Client.delivery_receipt(offline, %{request | purpose: "changed"})
+
+    assert %{requests: %{used: 1, remaining: 99_999}, tombstones: 0} = ExGIP.capacity(c.beta)
+  end
+
+  test "one external release, restart, invalid evidence and confirmed settlement", c do
+    stop_supervised!(@beta)
+
+    opts =
+      Keyword.merge(c.beta_options,
+        adapter: External,
+        external_worker: self(),
+        journal: [max_requests: 1, max_reviews: :infinity]
+      )
+
+    beta = start_supervised!({ExGIP, opts}, id: @beta)
+    request = proposal("external")
+    assert :ok = review(beta, request)
+    assert {:ok, h} = Client.submit(local(c.alpha, beta), request)
+    assert %{requests: %{status: :full}, reviews: %{remaining: :infinity}} = ExGIP.capacity(beta)
+    assert {:error, :invalid_transition} = ExGIP.release_external(beta, @alpha, h.id)
+    assert {:ok, %{"status" => "admitted"}} = ExGIP.advance(beta, @alpha, h.id)
+    assert {:ok, %{"status" => "admitted"}} = ExGIP.advance(beta, @alpha, h.id)
+
+    assert {:error, :forbidden} =
+             Task.async(fn -> ExGIP.release_external(beta, @alpha, h.id) end) |> Task.await()
+
+    assert {:ok, %{effect_id: digest}} = ExGIP.release_external(beta, @alpha, h.id)
+    assert digest == Wire.digest(Request.encode(request))
+    stop_supervised!(@beta)
+    beta = start_supervised!({ExGIP, opts}, id: @beta)
+    assert [%Handle{peer: @alpha, id: "external"} = released] = ExGIP.uncertain(beta)
+    assert [] = ExGIP.uncertain(beta, after: released)
+    assert {:error, :invalid_transition} = ExGIP.release_external(beta, @alpha, h.id)
+    assert {:ok, %{"status" => "uncertain", "sequence" => 3}} = ExGIP.advance(beta, @alpha, h.id)
+
+    assert {:error, :receipt_mismatch} =
+             ExGIP.reconcile_external(beta, @alpha, h.id, "different", :failed)
+
+    assert {:error, :invalid_output} =
+             ExGIP.reconcile_external(beta, @alpha, h.id, digest, {:ok, %{}})
+
+    assert {:error, :unconfirmed_result} =
+             ExGIP.reconcile_external(beta, @alpha, h.id, digest, :timeout)
+
+    result = {:ok, %{"allocation_ref" => "ref-external"}}
+
+    assert {:ok, %{"status" => "completed", "sequence" => 4}} =
+             ExGIP.reconcile_external(beta, @alpha, h.id, digest, result)
+
+    assert [] == ExGIP.uncertain(beta)
+
+    assert {:error, :invalid_transition} =
+             ExGIP.reconcile_external(beta, @alpha, h.id, digest, :failed)
+
+    assert {:ok, %{"status" => "completed", "sequence" => 4}} =
+             Client.sync(local(c.alpha, beta), h)
+  end
+
   test "lazily synchronizes signed events and stops at terminal state", c do
     request = proposal("ordered")
     assert :ok = review(c.beta, request)

@@ -114,6 +114,35 @@ defmodule ExGIP do
   @spec advance(gateway(), identity(), String.t()) :: result(document())
   def advance(server, peer, id), do: GenServer.call(server, {:advance, peer, id})
 
+  @doc """
+  Begins one external attempt for an admitted remote request. Only the configured
+  local `:external_worker` PID may call this function. The gateway rechecks the
+  grant and commits uncertainty before handing out the immutable request.
+  Use the returned digest as the provider idempotency key. A lost reply requires
+  a provider lookup by digest, never another dispatch.
+  """
+  @spec release_external(gateway(), identity(), String.t()) :: result(map())
+  def release_external(server, peer, id),
+    do: GenServer.call(server, {:external, {:release, peer, id}})
+
+  @doc """
+  Records confirmed provider truth for a released attempt. An unknown result must
+  remain uncertain. Only the configured worker may report completion or failure.
+  """
+  @spec reconcile_external(
+          gateway(),
+          identity(),
+          String.t(),
+          binary(),
+          {:ok, document()} | :failed
+        ) :: result(document())
+  def reconcile_external(server, peer, id, digest, result),
+    do: GenServer.call(server, {:external, {:resolve, peer, id, digest, result}})
+
+  @doc "Lifetime request keys including tombstones, review usage and remaining admission capacity."
+  @spec capacity(gateway()) :: map()
+  def capacity(server), do: GenServer.call(server, :capacity)
+
   @doc "Signs a specific observation after checking the recipient's current disclosure policy."
   @spec send_event(gateway(), identity(), String.t(), pos_integer()) :: result(Wire.packet())
   def send_event(server, peer, id, seq), do: GenServer.call(server, {:send_event, peer, id, seq})
@@ -146,6 +175,20 @@ defmodule ExGIP do
       do: raise(ArgumentError, "pending limit must be in 1..1000")
 
     GenServer.call(server, {:pending, cursor, limit})
+  end
+
+  @doc """
+  Pages inbound attempts requiring provider lookup, separately from pending work.
+  Use `status/4` to read each request digest. Never dispatch these handles again.
+  """
+  @spec uncertain(gateway(), keyword()) :: [Handle.t()] | {:error, :unsupported_store}
+  def uncertain(server, opts \\ []) do
+    limit = Keyword.get(opts, :limit, 32)
+
+    if not (is_integer(limit) and limit in 1..1000),
+      do: raise(ArgumentError, "uncertain limit must be in 1..1000")
+
+    GenServer.call(server, {:uncertain, Keyword.get(opts, :after), limit})
   end
 
   @doc "Returns the configured local capability manifest, or an error for a caller-only gateway."
@@ -228,6 +271,7 @@ defmodule ExGIP do
       caps: Map.get(directory, owner, %{}),
       manifest: manifest,
       published_manifest: Keyword.get(opts, :published_manifest, manifest),
+      external_worker: opts[:external_worker],
       adapter: adapter,
       context: opts[:context],
       peers: peers,
@@ -315,6 +359,17 @@ defmodule ExGIP do
     end
   end
 
+  def handle_call({:external, command}, {caller, _}, state) do
+    result =
+      if caller == state.external_worker do
+        Store.transaction(state.store, fn -> Interaction.external(state, command) end)
+      else
+        {:error, :forbidden}
+      end
+
+    {:reply, result, state}
+  end
+
   def handle_call(message, _from, state) do
     result = Store.transaction(state.store, fn -> operation(message, state) end)
     {:reply, result, state}
@@ -377,6 +432,9 @@ defmodule ExGIP do
   defp operation({:relation, relation}, state), do: Governance.install_relation(state, relation)
   defp operation({:review, raw, facts}, state), do: Governance.put_review(state, raw, facts)
 
+  defp operation({:uncertain, cursor, limit}, state),
+    do: Store.uncertain(state.store, state.owner, cursor, limit)
+
   defp operation({:pending, cursor, limit}, state),
     do: Store.pending(state.store, state.owner, cursor, limit)
 
@@ -406,6 +464,8 @@ defmodule ExGIP do
       {:ok, handle}
     end
   end
+
+  defp operation(:capacity, state), do: Journal.capacity(state.store, state.limits)
 
   defp operation(:store_stats, state), do: Store.stats(state.store)
 

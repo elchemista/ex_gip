@@ -62,6 +62,7 @@ defmodule ExGIP.OTPStoreTest do
         add(adapter, store, first, 3, "completed", 20)
         add(adapter, store, second, 2, "failed", 20)
         add(adapter, store, uncertain, 2, "uncertain", 19)
+        assert [%Handle{peer: @peer, id: "c"}] = adapter.uncertain(store, @owner, nil, 1)
         add(adapter, store, later, 2, "declined", 30)
         add(adapter, store, outbound, 2, "alternative", 40)
         add(adapter, store, outbound, 3.0, "completed", 50)

@@ -64,4 +64,29 @@ defmodule ExGIP.Journal do
     max_bytes = div(limits.max_document_bytes + 2, 3) * 4 + 256
     if byte_size(bytes) <= max_bytes, do: :ok, else: {:error, :document_too_large}
   end
+
+  @spec capacity(ExGIP.Store.t(), limits()) :: map()
+  def capacity(store, limits) do
+    stats = ExGIP.Store.stats(store)
+
+    %{
+      requests: usage(stats.requests, limits.max_requests),
+      tombstones: stats.tombstones,
+      reviews: usage(stats.reviews, limits.max_reviews)
+    }
+  end
+
+  defp usage(used, :infinity),
+    do: %{used: used, remaining: :infinity, limit: :infinity, status: :ok}
+
+  defp usage(used, limit) do
+    status =
+      cond do
+        used >= limit -> :full
+        used * 5 >= limit * 4 -> :warning
+        true -> :ok
+      end
+
+    %{used: used, remaining: max(limit - used, 0), limit: limit, status: status}
+  end
 end

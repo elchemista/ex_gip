@@ -76,7 +76,11 @@ defmodule ExGIP.Store do
   @callback request_count(term()) :: non_neg_integer()
   @doc "Counts retained local reviews. Prefer a transactional counter."
   @callback review_count(term()) :: non_neg_integer()
-  @optional_callbacks request_count: 1, review_count: 1
+  @doc "Lists released inbound attempts still awaiting provider confirmation."
+  @callback uncertain(term(), ExGIP.identity(), ExGIP.Handle.t() | nil, pos_integer()) :: [
+              ExGIP.Handle.t()
+            ]
+  @optional_callbacks request_count: 1, review_count: 1, uncertain: 4
 
   @doc false
   @spec open(keyword(), ExGIP.identity(), (-> DateTime.t())) :: {:ok, t()} | {:error, term()}
@@ -133,6 +137,15 @@ defmodule ExGIP.Store do
   @spec append(t(), key(), ExGIP.document(), binary(), integer()) :: :ok
   def append({module, ref}, key, event, raw, observed_at),
     do: module.append(ref, key, event, raw, observed_at)
+
+  @doc false
+  @spec uncertain(t(), ExGIP.identity(), ExGIP.Handle.t() | nil, pos_integer()) ::
+          [ExGIP.Handle.t()] | {:error, :unsupported_store}
+  def uncertain({module, ref}, owner, cursor, limit) do
+    if function_exported?(module, :uncertain, 4),
+      do: module.uncertain(ref, owner, cursor, limit),
+      else: {:error, :unsupported_store}
+  end
 
   @doc false
   @spec pending(t(), ExGIP.identity(), ExGIP.Handle.t() | nil, pos_integer()) :: [

@@ -152,7 +152,7 @@ defmodule ExGIP.Interaction do
 
     cond do
       status == "admitted" and previous_status == "admitted" ->
-        execute(state, request, raw, sequence)
+        execute(state, request, raw, sequence, previous)
 
       status == previous_status and reason == previous["reason"] ->
         {:ok, previous}
@@ -181,12 +181,17 @@ defmodule ExGIP.Interaction do
 
   defp evaluate_intake(state, request, raw, _), do: Governance.evaluate(state, request, raw)
 
-  defp execute(s, r, raw, seq) do
+  defp execute(s, r, raw, seq, previous) do
     resources = s.store |> Store.resources() |> JSON.decode!()
 
     cap = s.caps[r["capability"]]
 
     case Activation.execute(s, r, resources) do
+      :external ->
+        if cap["governance"]["effects"] == [] or Map.has_key?(s, :local_service_key),
+          do: {:error, :external_effect_unavailable},
+          else: {:ok, previous}
+
       {:ok, output, next} when is_map(next) ->
         with {:ok, output} <- validated_output(s.schemas, cap["output"], output),
              {:ok, staged} <- staged_resources(cap["governance"]["effects"], resources, next) do
@@ -202,6 +207,81 @@ defmodule ExGIP.Interaction do
         record(s, r, raw, seq, "failed", "invalid_handler_result")
     end
   end
+
+  @spec external(map(), tuple()) :: ExGIP.result(map())
+  def external(_, {_, "local-service:" <> _, _}), do: {:error, :external_effect_unavailable}
+
+  def external(_, {:resolve, "local-service:" <> _, _, _, _}),
+    do: {:error, :external_effect_unavailable}
+
+  def external(s, {:release, sender, id}) do
+    with {:ok, event, raw, request} <- external_request(s, sender, id, "admitted"),
+         :ok <- authorize_release(s, request, raw, event),
+         {:ok, attempt} <-
+           record(s, request, raw, event["sequence"] + 1, "uncertain", "awaiting_observation") do
+      {:ok, %{request: request, effect_id: attempt["request_digest"]}}
+    end
+  end
+
+  def external(s, {:resolve, sender, id, digest, result}) do
+    with {:ok, event, raw, request} <- external_request(s, sender, id, "uncertain"),
+         true <- event["request_digest"] == digest do
+      settle(s, request, raw, event["sequence"] + 1, result)
+    else
+      false -> {:error, :receipt_mismatch}
+      error -> error
+    end
+  end
+
+  defp external_request(s, sender, id, expected) do
+    key = [sender, s.owner, id]
+
+    case status(s, key) do
+      {:ok, %{"status" => ^expected} = event} ->
+        raw = Store.request(s.store, key)
+        {:ok, event, raw, JSON.decode!(raw)}
+
+      {:ok, _} ->
+        {:error, :invalid_transition}
+
+      error ->
+        error
+    end
+  end
+
+  defp authorize_release(s, r, raw, event) do
+    cond do
+      event["sequence"] + 2 > s.limits.max_events ->
+        {:error, :history_limit}
+
+      not match?({"admitted", _}, Governance.evaluate(s, r, raw)) ->
+        {:error, :not_admitted}
+
+      not match?([_ | _], s.caps[r["capability"]]["governance"]["effects"]) ->
+        {:error, :undeclared_effect}
+
+      Activation.execute(s, r, JSON.decode!(Store.resources(s.store))) != :external ->
+        {:error, :not_external}
+
+      true ->
+        :ok
+    end
+  end
+
+  defp settle(s, request, raw, seq, {:ok, output}) do
+    with {:ok, cap} <- lookup(s, request),
+         {:ok, validated} <- validated_output(s.schemas, cap["output"], output) do
+      record(s, request, raw, seq, "completed", nil, validated)
+    else
+      {:error, "invalid_output"} -> {:error, :invalid_output}
+      error -> error
+    end
+  end
+
+  defp settle(s, request, raw, seq, :failed),
+    do: record(s, request, raw, seq, "failed", "provider_failure")
+
+  defp settle(_, _, _, _, _), do: {:error, :unconfirmed_result}
 
   defp validated_output(schemas, schema, output) do
     with {:ok, _bytes, document} <- Wire.encode_object(output),

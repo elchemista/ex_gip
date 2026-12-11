@@ -18,10 +18,12 @@ defmodule ExGIP.Governance do
 
   Return JSON objects for the output and resources. The gateway validates the
   serialized output against the capability schema and commits both objects in
-  the same transaction. Keep external I/O outside this callback.
+  the same transaction. For a remote request requiring an external effect,
+  return `:external` and use `ExGIP.release_external/3` from the worker.
+  Keep external I/O outside this callback.
   """
   @callback execute(ExGIP.document(), map(), term()) ::
-              {:ok, ExGIP.document(), map()} | {:error, atom()}
+              {:ok, ExGIP.document(), map()} | {:error, atom()} | :external
   @doc "Supplies current local review facts when an operator has not installed a durable review."
   @callback review(ExGIP.document(), term()) :: review()
   @optional_callbacks review: 2, execute: 3

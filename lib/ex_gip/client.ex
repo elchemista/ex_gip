@@ -44,6 +44,39 @@ defmodule ExGIP.Client do
     end
   end
 
+  @doc """
+  Proves delivery of these exact request bytes with a verified contiguous event.
+  A receipt proves intake even when the receiver later declines. If needed this
+  fetches the first event only. It never submits, retries or advances a request.
+  """
+  @spec delivery_receipt(t(), Request.t()) :: {:ok, observation()} | {:error, term()}
+  def delivery_receipt(client, %Request{} = request) do
+    handle = %Handle{peer: request.to, id: request.id}
+
+    with {:ok, event} <- first_known(client, handle) do
+      verify_receipt(event, request)
+    end
+  end
+
+  defp first_known(client, handle) do
+    case status(client, handle) do
+      {:ok, nil} -> sync(client, handle, limit: 1)
+      result -> result
+    end
+  end
+
+  defp verify_receipt(nil, _), do: {:error, :delivery_unconfirmed}
+
+  defp verify_receipt(event, request) do
+    if event["from"] == request.to and event["to"] == request.from and
+         event["relates_to"] == request.id and
+         event["request_digest"] == Wire.digest(Request.encode(request)) do
+      {:ok, Map.take(event, ~w(id from to relates_to sequence status request_digest))}
+    else
+      {:error, :receipt_mismatch}
+    end
+  end
+
   @doc "Returns the last verified local outcome, or nil before the first receipt."
   @spec status(t(), Handle.t()) :: progress()
   def status(client, %Handle{} = handle),

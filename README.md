@@ -171,3 +171,48 @@ with its original version. [Guida ai servizi dinamici](guides/servizi-dinamici.m
 
 For deployment options and runnable gRPC, MCP and Spectre examples, see the
 [documentation index](guides/overview.md).
+
+## Lost acknowledgements and external effects
+
+`ExGIP.Client.delivery_receipt(client, request)` checks the original body
+digest, identity pair and reference against a verified contiguous event.
+It uses local evidence first and may request event 1. It never submits the
+proposal. Even a declined request can have a valid delivery receipt.
+Read `Client.sync/2` separately to find out what the service did.
+
+A pure handler may return `:external` for a remote capability with declared
+effects. Use durable storage such as SQLite and configure the gateway with
+`external_worker: worker_pid`. The worker is a trusted application process.
+Start the gateway with its replacement PID when replacing a worker.
+
+1. Advance normally to `admitted`. The worker calls
+   `ExGIP.release_external(gateway, peer, id)`. The gateway rechecks the
+   current review, relationship and handler. It needs room for two more
+   events. A successful release journals `uncertain` before returning
+   `{:ok, %{effect_id: digest, request: request}}` to the worker.
+2. Submit the immutable operation to an idempotent provider outside the
+   transaction, using the digest as the provider key. This is the single
+   handoff. If the reply is lost, the handoff will not be issued again.
+3. After a crash, page `ExGIP.uncertain(gateway, limit: 32)` and continue
+   with `after: last_handle`. Read the digest from the inbound status
+   with `ExGIP.status(gateway, :inbound, peer, id)`. Look up provider truth.
+   This also covers a crash between journal commit and provider contact.
+   Keep the attempt open if the provider cannot establish the result.
+4. Only after confirmation, call
+   `ExGIP.reconcile_external(gateway, peer, id, digest, {:ok, output})`
+   or report `:failed` for a **known failure**. A bad digest, invalid
+   output or timeout leaves uncertainty intact. The gateway validates
+   the schema and trusts the worker to authenticate provider evidence.
+
+The built-in stores index uncertain inbound work separately from
+`pending/2`. Custom stores can implement `uncertain/4`. Ephemeral storage
+cannot retain release history after a restart.
+
+## Capacity
+
+Poll `ExGIP.capacity(gateway)` for request keys and reviews. Each entry
+reports used, remaining, limit and status. Status changes to `:warning`
+at 80% and `:full` at the limit. The default is 100,000 of each per
+gateway. Pruning terminal bodies leaves permanent request tombstones,
+so it does not replenish key capacity. Increase `journal: [max_requests: n]`
+before saturation and preserve the original journal across restarts.

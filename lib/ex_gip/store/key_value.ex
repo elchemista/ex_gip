@@ -32,6 +32,7 @@ defmodule ExGIP.Store.KeyValue do
       latest: 2,
       append: 5,
       pending: 4,
+      uncertain: 4,
       relation: 2,
       put_relation: 3,
       review: 2,
@@ -112,13 +113,18 @@ defmodule ExGIP.Store.KeyValue do
   end
 
   @spec pending(t(), String.t(), Handle.t() | nil, pos_integer()) :: [Handle.t()]
-  def pending(store, owner, cursor, limit) do
+  def pending(store, owner, cursor, limit), do: page(store, :pending, owner, cursor, limit)
+
+  @spec uncertain(t(), String.t(), Handle.t() | nil, pos_integer()) :: [Handle.t()]
+  def uncertain(store, owner, cursor, limit), do: page(store, :uncertain, owner, cursor, limit)
+
+  defp page(store, index, owner, cursor, limit) do
     after_key = if cursor, do: [cursor.peer, cursor.id], else: []
 
     store
-    |> forward({:pending, {owner, after_key}, nil})
-    |> Stream.take_while(&match?({:pending, {^owner, _}, nil}, &1))
-    |> Stream.map(fn {:pending, {^owner, [peer, id]}, nil} -> %Handle{peer: peer, id: id} end)
+    |> forward({index, {owner, after_key}, nil})
+    |> Stream.take_while(&match?({^index, {^owner, _}, nil}, &1))
+    |> Stream.map(fn {^index, {^owner, [peer, id]}, nil} -> %Handle{peer: peer, id: id} end)
     |> Enum.take(limit)
   end
 
@@ -227,6 +233,9 @@ defmodule ExGIP.Store.KeyValue do
 
   defp update_pending(store, [sender, recipient, id], previous, status)
        when recipient == store.owner do
+    uncertain = {:uncertain, {recipient, [sender, id]}, nil}
+    if status == "uncertain", do: put(store, uncertain, true)
+    if match?({_, "uncertain", _}, previous), do: delete(store, uncertain)
     key = {:pending, {recipient, [sender, id]}, nil}
     was_open = match?({_, old, _} when old in @open, previous)
 
