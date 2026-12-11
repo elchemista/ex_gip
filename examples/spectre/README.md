@@ -9,7 +9,12 @@ mix test --warnings-as-errors
 mix run demo.exs
 ```
 
-The example requires Elixir 1.19 or later and the released Spectre dependencies. The router uses deterministic commands and needs no model provider. The demo provisions two synthetic domains, seeds a verified review at Beta for its fixture, then displays the Spectre consent presentation and simulates a confirming operator. Tests exercise consent rejection, policy refusal, revocation after admission, lost acknowledgements, repeated requests, subject isolation, supervised Activities and delivery across real loopback HTTP and WebSocket connections.
+The example requires Elixir 1.19 or later. It loads the real
+[SpectreGIP](https://github.com/elchemista/spectre_gip/tree/59d54bcd59ed33f7c0ceb20bc789df9ecac5d667)
+adapter at a fixed commit. The ExGIP dependency is always this checkout.
+Set `SPECTRE_GIP_PATH` to an absolute path for local bridge development.
+The main ExGIP project has no dependency on Spectre.
+ The router uses deterministic commands and needs no model provider. The demo provisions two synthetic domains, seeds a verified review at Beta for its fixture, then displays the Spectre consent presentation and simulates a confirming operator. Tests exercise consent rejection, policy refusal, revocation after admission, lost acknowledgements, repeated requests, subject isolation, supervised Activities and delivery across real loopback HTTP and WebSocket connections.
 
 Run `mix format --check-formatted`, `mix credo --strict` and `mix dialyzer` from this project for the same quality checks as ExGIP.
 
@@ -21,7 +26,7 @@ The reusable package is defined in [lib/package.ex](lib/package.ex). The Stack f
 defmodule MyApp.Stack do
   use Spectre.Stack
 
-  install(ExGIP.Spectre.Package,
+  install(SpectreGIP.Package,
     from: "https://alpha.example",
     to: "https://beta.example",
     capability: "allocation.request@1.0",

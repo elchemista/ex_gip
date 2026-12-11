@@ -3,8 +3,8 @@ defmodule ExGIP.Spectre.IntegrationTest do
 
   alias ExGIP.{Client, Example, Request, Transport}
   alias ExGIP.Spectre.Demo.Session
-  alias ExGIP.Spectre.Tool
   alias Spectre.Server
+  alias SpectreGIP.Tool
 
   @alpha "https://alpha.example"
   @beta "https://beta.example"

@@ -2,7 +2,7 @@ defmodule ExGIP.Spectre.Demo.Stack do
   @moduledoc "Pins the sample capability and narrows the observer's tool scope."
   use Spectre.Stack
 
-  install(ExGIP.Spectre.Package,
+  install(SpectreGIP.Package,
     from: "https://alpha.example",
     to: "https://beta.example",
     capability: "allocation.request@1.0",
@@ -11,7 +11,7 @@ defmodule ExGIP.Spectre.Demo.Stack do
     evidence_refs: ["attestation-482"]
   )
 
-  activity(:gip_observer, ExGIP.Spectre.Observer,
+  activity(:gip_observer, SpectreGIP.Observer,
     tools: [{:gip, :observe}],
     requires: [{:gip, :observe}]
   )

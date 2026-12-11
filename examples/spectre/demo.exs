@@ -1,7 +1,8 @@
 Code.require_file("../domains.exs", __DIR__)
 
 alias ExGIP.{Client, Example, Request, Transport}
-alias ExGIP.Spectre.{Demo.Session, Tool}
+alias ExGIP.Spectre.Demo.Session
+alias SpectreGIP.Tool
 alias Spectre.Server
 
 alpha_id = "https://alpha.example"
