@@ -64,10 +64,15 @@ defmodule ExGIP.Interaction do
   @spec receive_local(map(), ExGIP.Store.key(), ExGIP.document()) ::
           ExGIP.result(ExGIP.document())
   def receive_local(state, key, request) do
-    raw = JSON.encode!(request)
-
-    with :ok <- Journal.document(state.limits, raw) do
+    with {:ok, raw, request} <- Wire.encode_object(request),
+         :ok <- Journal.document(state.limits, raw) do
       receive_request(Map.put(state, :local_service_key, key), request, raw)
+    else
+      {:error, reason} when reason in [:invalid_json, :duplicate_key] ->
+        {:error, :invalid_contract}
+
+      error ->
+        error
     end
   end
 
@@ -155,15 +160,11 @@ defmodule ExGIP.Interaction do
 
     case s.adapter.execute(r, resources, s.context) do
       {:ok, output, next} when is_map(next) ->
-        cond do
-          not is_map(output) or Contract.validate(s.schemas, cap["output"], output) != :ok ->
-            record(s, r, raw, seq, "failed", "invalid_output")
-
-          cap["governance"]["effects"] == [] and resources !== next ->
-            record(s, r, raw, seq, "failed", "undeclared_effect")
-
-          true ->
-            commit_output(s, r, raw, seq, output, resources, next)
+        with {:ok, output} <- validated_output(s.schemas, cap["output"], output),
+             {:ok, staged} <- staged_resources(cap["governance"]["effects"], resources, next) do
+          commit_output(s, r, raw, seq, output, staged)
+        else
+          {:error, reason} -> record(s, r, raw, seq, "failed", reason)
         end
 
       {:error, _} ->
@@ -174,10 +175,29 @@ defmodule ExGIP.Interaction do
     end
   end
 
-  defp commit_output(s, r, raw, seq, output, resources, next) do
+  defp validated_output(schemas, schema, output) do
+    with {:ok, _bytes, document} <- Wire.encode_object(output),
+         :ok <- Contract.validate(schemas, schema, document) do
+      {:ok, document}
+    else
+      _ -> {:error, "invalid_output"}
+    end
+  end
+
+  defp staged_resources(_effects, resources, resources), do: {:ok, nil}
+  defp staged_resources([], _resources, _next), do: {:error, "undeclared_effect"}
+
+  defp staged_resources(_effects, _resources, next) do
+    case Wire.encode_object(next) do
+      {:ok, bytes, _document} -> {:ok, bytes}
+      {:error, _reason} -> {:error, "invalid_handler_result"}
+    end
+  end
+
+  defp commit_output(s, r, raw, seq, output, staged) do
     case record(s, r, raw, seq, "completed", nil, output) do
-      {:ok, _} = success ->
-        if resources !== next, do: Store.put_resources(s.store, JSON.encode!(next))
+      {:ok, _} = success when is_binary(staged) ->
+        :ok = Store.put_resources(s.store, staged)
         success
 
       {:error, :document_too_large} ->

@@ -27,6 +27,45 @@ defmodule ExGIP.ServicePlug do
   alias ExGIP.Wire
   alias Plug.Conn.Utils
 
+  @typedoc "A named service interface or one with endpoint-specific options."
+  @type interface ::
+          :gip
+          | :openapi
+          | :rest
+          | :websocket
+          | :mcp
+          | {:gip | :openapi | :rest | :websocket | :mcp, keyword()}
+          | {:mcp, module()}
+
+  @typedoc "Options used to mount a declarative service in a Plug router."
+  @type option ::
+          {:service, module()}
+          | {:interfaces, [interface()]}
+          | {:authorization, module()}
+          | {:context, term()}
+          | {:request_ttl, pos_integer()}
+          | {:max_request_bytes, pos_integer()}
+          | {:allowed_origins, [String.t()]}
+          | {:authentication_challenge, String.t()}
+          | ExGIP.Plug.plug_option()
+
+  @typedoc "The initialized configuration passed to the Plug callbacks."
+  @type config :: %{
+          service: module(),
+          authorization: module() | nil,
+          context: term(),
+          runtime: keyword(),
+          selections: [{atom(), map() | keyword()}],
+          gateway_plug: ExGIP.Plug.config() | nil,
+          rest: boolean(),
+          mcp: %{[String.t()] => map()},
+          max_request_bytes: pos_integer(),
+          read_timeout: pos_integer(),
+          allowed_origins: [String.t()],
+          authentication_challenge: String.t() | nil,
+          resolver: ExGIP.MCP.Tool.resolver()
+        }
+
   @pending ~w(received needs_information awaiting_approval admitted)
   @reserved_paths [".well-known", "api", "gip", "openapi.json"]
   @errors %{
@@ -50,8 +89,9 @@ defmodule ExGIP.ServicePlug do
     rejected: 422
   }
 
+  @doc "Resolves the service declaration and validates the selected interface configuration."
   @impl Plug
-  @spec init(keyword()) :: map()
+  @spec init([option()]) :: config()
   def init(opts) do
     service = Keyword.fetch!(opts, :service)
     Code.ensure_compiled!(service)
@@ -85,27 +125,26 @@ defmodule ExGIP.ServicePlug do
       mcp: mcp,
       max_request_bytes: positive_option!(opts, :max_request_bytes, 1_048_576),
       read_timeout: positive_option!(opts, :read_timeout, 5_000),
-      allowed_origins: Keyword.get(opts, :allowed_origins, []),
+      allowed_origins: allowed_origins!(opts),
       authentication_challenge: opts[:authentication_challenge],
       resolver: {ExGIP.Contract, Map.new(service.schemas(), &{Map.fetch!(&1, "$id"), &1})}
     }
   end
 
   @doc "Returns Service Card interface descriptors for the selected routes and mount path."
-  @spec interfaces(map() | keyword(), String.t()) :: [map()]
+  @spec interfaces(config() | [option()], String.t()) :: [ExGIP.document()]
   def interfaces(config, mount \\ "/")
 
   def interfaces(opts, mount) when is_list(opts) do
     service = Keyword.fetch!(opts, :service)
-    interfaces(%{selections: selected_interfaces(opts, service)}, mount)
+    describe_interfaces(selected_interfaces(opts, service), mount)
   end
 
-  def interfaces(config, mount) do
-    Enum.map(config.selections, &descriptor(&1, String.trim_trailing(mount, "/")))
-  end
+  def interfaces(%{selections: selections}, mount), do: describe_interfaces(selections, mount)
 
+  @doc "Dispatches a mounted request and authenticates callers of REST and MCP operations."
   @impl Plug
-  @spec call(Plug.Conn.t(), map()) :: Plug.Conn.t()
+  @spec call(Plug.Conn.t(), config()) :: Plug.Conn.t()
   def call(%{path_info: path} = conn, %{gateway_plug: config})
       when path in [["gip"], ["gip", "ws"]] and is_map(config) do
     ExGIP.Plug.call(conn, config)
@@ -219,6 +258,16 @@ defmodule ExGIP.ServicePlug do
   defp rest(%{method: "GET", path_info: ["api", "requests", request_id]} = conn, config, subject) do
     respond(conn, Runtime.status(config.runtime, subject, URI.decode(request_id)))
   end
+
+  defp rest(%{path_info: ["api", route]} = conn, _config, _subject)
+       when route in ["openapi.json", "capabilities"],
+       do: method_not_allowed(conn, "GET")
+
+  defp rest(%{path_info: ["api", "requests", _]} = conn, _config, _subject),
+    do: method_not_allowed(conn, "GET")
+
+  defp rest(%{path_info: ["api", "capabilities", _, _]} = conn, _config, _subject),
+    do: method_not_allowed(conn, "POST")
 
   defp rest(conn, _config, _subject), do: send_error(conn, :not_found)
 
@@ -338,6 +387,14 @@ defmodule ExGIP.ServicePlug do
     end
   end
 
+  defp allowed_origins!(opts) do
+    origins = Keyword.get(opts, :allowed_origins, [])
+
+    if is_list(origins) and Enum.all?(origins, &is_binary/1),
+      do: origins,
+      else: raise(ArgumentError, ":allowed_origins must be a list of strings")
+  end
+
   defp json(conn, status, data) do
     conn
     |> put_resp_content_type("application/json")
@@ -350,6 +407,11 @@ defmodule ExGIP.ServicePlug do
   defp title(service),
     do:
       get_in(service.manifest() || %{}, ["identity", "name"]) || List.last(Module.split(service))
+
+  defp describe_interfaces(selections, mount) do
+    prefix = String.trim_trailing(mount, "/")
+    Enum.map(selections, &descriptor(&1, prefix))
+  end
 
   defp descriptor({:gip, _}, mount) do
     %{"protocol" => "gip", "transport" => "https", "url" => mount <> "/gip"}

@@ -22,6 +22,7 @@ defmodule ExGIP.GovernedServiceRuntimeEdgeTest do
         purpose(:report)
         relation(:reporter)
         approval(:required)
+        effect(:report_recorded)
       end
 
       handler(:submit)
@@ -34,7 +35,17 @@ defmodule ExGIP.GovernedServiceRuntimeEdgeTest do
     @impl true
     def review(_proposal, _context), do: %{"permit" => true}
 
-    defp submit(_request, resources, _context), do: {:ok, %{}, resources}
+    defp submit(%{"input" => %{"title" => "invalid-output"}}, resources, _context),
+      do: {:ok, %{"result" => self()}, Map.put(resources, "committed", true)}
+
+    defp submit(%{"input" => %{"title" => "duplicate-output"}}, resources, _context),
+      do: {:ok, %{"result" => 1, result: 2}, Map.put(resources, "committed", true)}
+
+    defp submit(%{"input" => %{"title" => "invalid-resources"}}, resources, _context),
+      do: {:ok, %{}, Map.put(resources, "committed", <<255>>)}
+
+    defp submit(_request, resources, _context),
+      do: {:ok, %{"committed" => Map.get(resources, "committed", false)}, resources}
   end
 
   defmodule Authorization do
@@ -56,18 +67,29 @@ defmodule ExGIP.GovernedServiceRuntimeEdgeTest do
       from =
         if context == :invalid_binding, do: "invalid-identity", else: "https://reporter.example"
 
+      proposal = %{
+        from: from,
+        purpose: "report",
+        relation: %{"id" => "reporters", "generation" => 1}
+      }
+
       {:ok,
-       %{
-         from: from,
-         purpose: "report",
-         relation: %{"id" => "reporters", "generation" => 1}
-       }}
+       if(context == :invalid_evidence,
+         do: Map.put(proposal, :evidence_refs, self()),
+         else: proposal
+       )}
     end
   end
 
   test "rejects malformed or unknown submissions before transport access" do
     runtime = [service: Reports, authorization: Authorization, gateway: :missing_service_gateway]
-    invalid_inputs = [[], %{"title" => self()}, %{"title" => "Bridge", title: "Duplicate"}]
+
+    invalid_inputs = [
+      [],
+      %{"title" => self()},
+      %{"title" => <<255>>},
+      %{"title" => "Bridge", title: "Duplicate"}
+    ]
 
     for input <- invalid_inputs do
       assert {:error, :invalid_request} =
@@ -132,7 +154,7 @@ defmodule ExGIP.GovernedServiceRuntimeEdgeTest do
   test "binds trusted authority and applies the gateway disclosure policy" do
     runtime = start_reports(context: :hide)
 
-    for context <- [:missing_binding, :invalid_binding] do
+    for context <- [:missing_binding, :invalid_binding, :invalid_evidence] do
       assert {:error, :forbidden} =
                Runtime.submit(
                  Keyword.put(runtime, :context, context),
@@ -151,6 +173,40 @@ defmodule ExGIP.GovernedServiceRuntimeEdgeTest do
 
     assert %{requests: 1} = ExGIP.store_stats(Reports)
     assert {:error, :forbidden} = Runtime.status(runtime, @subject, "hidden")
+  end
+
+  test "unserializable handler data is a terminal failure without changes to the resources" do
+    runtime = start_reports([])
+    gateway = Process.whereis(Reports)
+
+    for {title, reason} <- [
+          {"invalid-output", "invalid_output"},
+          {"duplicate-output", "invalid_output"},
+          {"invalid-resources", "invalid_handler_result"}
+        ] do
+      input = %{"title" => title}
+
+      assert {:ok, %{"status" => "awaiting_approval"}} =
+               Runtime.submit(runtime, @subject, "report.submit", "1.0", input, title)
+
+      assert {:error, :invalid_review} =
+               Runtime.put_review(runtime, @subject, title, Map.put(@facts, "note", self()))
+
+      assert :ok = Runtime.put_review(runtime, @subject, title, @facts)
+
+      assert {:ok, %{"status" => "failed", "reason" => ^reason}} =
+               Runtime.submit(runtime, @subject, "report.submit", "1.0", input, title)
+    end
+
+    assert Process.whereis(Reports) == gateway
+
+    assert {:ok, %{"status" => "awaiting_approval"}} =
+             Runtime.submit(runtime, @subject, "report.submit", "1.0", @input, "fresh")
+
+    assert :ok = Runtime.put_review(runtime, @subject, "fresh", @facts)
+
+    assert {:ok, %{"status" => "completed", "output" => %{"committed" => false}}} =
+             Runtime.submit(runtime, @subject, "report.submit", "1.0", @input, "fresh")
   end
 
   test "retains the original deadline across retries even if the configured TTL changes" do

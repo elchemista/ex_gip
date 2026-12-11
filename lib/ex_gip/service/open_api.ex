@@ -9,8 +9,8 @@ defmodule ExGIP.Service.OpenAPI do
   }
   @statuses ~w(received needs_information awaiting_approval alternative declined expired admitted completed failed uncertain)
 
-  @doc "Builds a REST document with a version-specific submission route for each capability."
-  @spec document(String.t(), [map()], String.t()) :: map()
+  @doc "Builds an OpenAPI document for the visible capability versions under the REST mount."
+  @spec document(String.t(), [ExGIP.Service.capability()], String.t()) :: ExGIP.document()
   def document(title, capabilities, mount) do
     base = %{
       "/capabilities" => %{
@@ -64,17 +64,17 @@ defmodule ExGIP.Service.OpenAPI do
   end
 
   @doc "Returns the request envelope schema for a capability."
-  @spec request_schema(map()) :: map()
+  @spec request_schema(ExGIP.document()) :: ExGIP.document()
   def request_schema(input_schema) do
     object(%{"request_id" => @request_id, "input" => input_schema}, ~w(input request_id))
   end
 
   @doc "Returns the status-request envelope schema."
-  @spec status_schema() :: map()
+  @spec status_schema() :: ExGIP.document()
   def status_schema, do: object(%{"request_id" => @request_id}, ~w(request_id))
 
-  @doc "Returns the outcome envelope schema, optionally with a known capability's output."
-  @spec outcome_schema(map()) :: map()
+  @doc "Returns the outcome envelope schema, with output required for a completed request."
+  @spec outcome_schema(ExGIP.document()) :: ExGIP.document()
   def outcome_schema(output_schema \\ %{"type" => "object"}) do
     object(
       %{
@@ -86,6 +86,11 @@ defmodule ExGIP.Service.OpenAPI do
       },
       ~w(request_id status sequence)
     )
+    |> Map.merge(%{
+      "if" => %{"properties" => %{"status" => %{"const" => "completed"}}},
+      "then" => %{"required" => ["output"]},
+      "else" => %{"not" => %{"required" => ["output"]}}
+    })
   end
 
   defp operation(capability) do

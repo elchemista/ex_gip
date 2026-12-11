@@ -7,19 +7,21 @@ defmodule ExGIP.MCP.Adapter do
   service runtime using the authority established by the host application.
   """
 
-  @type result :: {:ok, map()} | {:error, term()}
+  @typedoc "A structured tool result or diagnostic supplied by the adapter."
+  @type result :: {:ok, ExGIP.document()} | {:error, term()}
 
+  @typedoc "Capabilities and governed operations bound to one authenticated request."
   @type context :: %{
           service: module(),
-          capabilities: [map()],
+          capabilities: [ExGIP.Service.capability()],
           adapter_options: keyword(),
-          submit: (String.t(), String.t(), map(), String.t() -> result()),
+          submit: (String.t(), String.t(), ExGIP.document(), String.t() -> result()),
           status: (String.t() -> result())
         }
 
-  @doc "Returns MCP tool descriptors with JSON object argument schemas."
-  @callback tools(context()) :: [map()]
+  @doc "Returns MCP tool descriptors with JSON object argument and optional result schemas."
+  @callback tools(context()) :: [ExGIP.document()]
 
   @doc "Invokes a tool with validated arguments. A binary error is public text."
-  @callback call(String.t(), map(), context()) :: result()
+  @callback call(String.t(), ExGIP.document(), context()) :: result()
 end

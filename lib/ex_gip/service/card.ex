@@ -11,8 +11,23 @@ defmodule ExGIP.Service.Card do
   @spec path() :: String.t()
   def path, do: "/.well-known/gip-service.json"
 
-  @doc "Builds a card from the service catalog and the interfaces enabled at deployment."
-  @spec build(module(), keyword()) :: ExGIP.document()
+  @typedoc "Deployment metadata used to build a public Service Card."
+  @type option ::
+          {:mount, String.t()}
+          | {:interfaces, [ExGIP.document()]}
+          | {:manifest, String.t()}
+          | {:type, String.t()}
+          | {:governance, ExGIP.document()}
+
+  @doc """
+  Builds a card from the service's public catalog and deployed interfaces.
+
+  Set `:mount` to the actual ServicePlug prefix or supply the complete list of
+  public `:interfaces`. Set `:manifest` for a deployment that serves the manifest
+  separately or whose card advertises no public capabilities. Raises
+  `ArgumentError` for a document that fails the Service Card profile.
+  """
+  @spec build(module(), [option()]) :: ExGIP.document()
   def build(service, opts \\ []) do
     metadata = Service.discovery(service)
     mount = Keyword.get(opts, :mount, "/")
@@ -93,8 +108,10 @@ defmodule ExGIP.Service.Card do
       {:ok, %URI{scheme: nil, host: nil, query: nil, fragment: nil, path: "/" <> _}} ->
         true
 
-      {:ok, %URI{scheme: scheme, userinfo: nil, host: host, query: nil, fragment: nil}} ->
-        scheme in schemes and is_binary(host) and host != ""
+      {:ok,
+       %URI{scheme: scheme, userinfo: nil, host: host, port: port, query: nil, fragment: nil}} ->
+        scheme in schemes and is_binary(host) and host != "" and
+          (is_nil(port) or port in 1..65_535)
 
       _ ->
         false

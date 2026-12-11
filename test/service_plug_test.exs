@@ -6,6 +6,7 @@ defmodule ExGIP.ServicePlugTest do
 
   alias ExGIP.MCP.Standard
   alias ExGIP.{Node, ServicePlug}
+  alias ExGIP.Service.OpenAPI
 
   @client "https://transport-caller.example"
   @owner "https://transport-service.example"
@@ -27,7 +28,8 @@ defmodule ExGIP.ServicePlugTest do
               "request_id" => %{"type" => "string"}
             },
             "required" => ["description", "request_id"]
-          }
+          },
+          "outputSchema" => OpenAPI.outcome_schema()
         }
       ]
     end
@@ -35,6 +37,9 @@ defmodule ExGIP.ServicePlugTest do
     @impl true
     def call(_name, %{"description" => "diagnostic"}, _context),
       do: {:error, "A public tool diagnostic."}
+
+    def call(_name, %{"description" => "invalid-output"}, _context),
+      do: {:ok, %{"private_result" => "unexpected data"}}
 
     def call(_name, %{"request_id" => request_id, "description" => description}, context) do
       context.submit.("animals.report", "1.0", %{"description" => description}, request_id)
@@ -308,6 +313,49 @@ defmodule ExGIP.ServicePlugTest do
              rpc(config, "/mcp", "tools/call", %{"name" => "animals.report.v1.0"}, "alice")
   end
 
+  test "MCP declines structured results outside the advertised contract", %{config: config} do
+    assert %{
+             "result" =>
+               %{
+                 "isError" => true,
+                 "content" => [%{"text" => "The tool result did not match its output schema."}]
+               } = result
+           } =
+             rpc(
+               config,
+               "/mcp/kinetic",
+               "tools/call",
+               %{
+                 "name" => "action.command",
+                 "arguments" => %{"request_id" => "invalid", "description" => "invalid-output"}
+               },
+               "alice"
+             )
+
+    refute Map.has_key?(result, "structuredContent")
+
+    validator = JSV.build!(OpenAPI.outcome_schema())
+    completed = %{"status" => "completed", "request_id" => "report-42", "sequence" => 3}
+    assert {:error, _} = JSV.validate(completed, validator)
+    assert {:ok, _} = JSV.validate(Map.put(completed, "output", %{}), validator)
+    pending = %{completed | "status" => "admitted"}
+    assert {:ok, _} = JSV.validate(pending, validator)
+    assert {:error, _} = JSV.validate(Map.put(pending, "output", %{}), validator)
+  end
+
+  test "known REST routes advertise the allowed method", %{config: config} do
+    for {path, allowed} <- [
+          {"/api/openapi.json", "GET"},
+          {"/api/capabilities", "GET"},
+          {"/api/requests/report-42", "GET"},
+          {"/api/capabilities/animals.report/1.0", "POST"}
+        ] do
+      response = request(config, :delete, path, nil, "alice")
+      assert response.status == 405
+      assert get_resp_header(response, "allow") == [allowed]
+    end
+  end
+
   test "interface selection and HTTP limits apply without modifying the native gateway", %{
     config: config
   } do
@@ -433,7 +481,9 @@ defmodule ExGIP.ServicePlugTest do
           {[interfaces: [mcp: [mode: :unsupported]]], ~r/MCP mode/},
           {[interfaces: [mcp: [mode: :standard, adapter: CallerOnly]]], ~r/MCP adapter/},
           {[interfaces: [mcp: [path: "/api"]]], ~r/MCP :path/},
-          {[max_request_bytes: 0], ~r/max_request_bytes/}
+          {[max_request_bytes: 0], ~r/max_request_bytes/},
+          {[allowed_origins: nil], ~r/allowed_origins/},
+          {[allowed_origins: [:invalid]], ~r/allowed_origins/}
         ] do
       assert_raise ArgumentError, message, fn ->
         ServicePlug.init([service: Animals, authorization: Authorization] ++ options)

@@ -21,13 +21,15 @@ defmodule ExGIP.A2A do
           authenticate: (term() -> {:ok, ExGIP.identity()} | {:error, term()}),
           max_packet_bytes: pos_integer()
         ]
+  @type request_options :: [tenant: String.t()]
+  @type response_options :: [context_id: String.t(), max_packet_bytes: pos_integer()]
 
   @doc "Returns the extension URI for the Agent Card and A2A-Extensions header."
   @spec extension() :: String.t()
   def extension, do: @extension
 
   @doc "Builds an A2A JSON-RPC request around an already packed GIP packet."
-  @spec request(binary(), rpc_id(), keyword()) :: map()
+  @spec request(binary(), rpc_id(), request_options()) :: ExGIP.document()
   def request(packet, rpc_id, opts \\ []) when is_binary(packet) do
     params = %{"message" => message("ROLE_USER", encode_packet(packet))}
     params = if tenant = opts[:tenant], do: Map.put(params, "tenant", tenant), else: params
@@ -41,7 +43,7 @@ defmodule ExGIP.A2A do
   verified GIP sender identity. The gateway independently verifies packet
   authenticity and recipient and applies its disclosure policy.
   """
-  @spec dispatch(ExGIP.gateway(), term(), term(), options()) :: map()
+  @spec dispatch(ExGIP.gateway(), term(), term(), options()) :: ExGIP.document()
   def dispatch(gateway, request, host_context, opts)
 
   def dispatch(
@@ -80,15 +82,22 @@ defmodule ExGIP.A2A do
   def dispatch(_gateway, _request, _context, _opts),
     do: rpc_error(nil, -32_600, "Invalid request.")
 
-  @doc "Checks JSON-RPC correlation and recovers the GIP transport result."
-  @spec decode_response(term(), rpc_id(), keyword()) :: ExGIP.Transport.response()
+  @doc "Derives the A2A context ID shared by a GIP submission and its observation queries."
+  @spec context_id(binary()) :: {:ok, String.t()} | {:error, :invalid_packet}
+  def context_id(packet) do
+    with {:ok, _peer, context} <- packet_context(packet), do: {:ok, context}
+  end
+
+  @doc "Checks the JSON-RPC ID and optional expected `:context_id` before decoding the GIP reply."
+  @spec decode_response(term(), rpc_id(), response_options()) :: ExGIP.Transport.response()
   def decode_response(response, id, opts \\ []) do
     limit = Keyword.get(opts, :max_packet_bytes, @max_packet_bytes)
+    expected_context = Keyword.get(opts, :context_id)
 
     case response do
       %{"jsonrpc" => "2.0", "id" => ^id, "result" => %{"message" => message} = result}
       when map_size(result) == 1 and map_size(response) == 3 ->
-        decode_result(message, limit)
+        decode_result(message, expected_context, limit)
 
       %{"jsonrpc" => "2.0", "id" => ^id, "error" => error} when map_size(response) == 3 ->
         decode_error(error)
@@ -131,16 +140,27 @@ defmodule ExGIP.A2A do
 
   defp data(_message, _role), do: {:error, :invalid_response}
 
-  defp decode_result(%{"contextId" => context_id} = message, limit)
-       when is_binary(context_id) and byte_size(context_id) > 0 do
-    case data(message, "ROLE_AGENT") do
-      {:ok, %{"accepted" => true} = data} when map_size(data) == 1 -> {:ok, :accepted}
-      {:ok, data} -> decode_packet(data, limit)
-      error -> error
+  defp decode_result(%{"contextId" => context_id} = message, expected_context, limit)
+       when is_binary(context_id) and (is_nil(expected_context) or context_id == expected_context) do
+    if Regex.match?(~r/\Agip-[0-9a-f]{64}\z/, context_id) and is_nil(message["taskId"]) do
+      case data(message, "ROLE_AGENT") do
+        {:ok, %{"accepted" => true} = data} when map_size(data) == 1 -> {:ok, :accepted}
+        {:ok, data} -> decode_observation(data, limit)
+        error -> error
+      end
+    else
+      {:error, :invalid_response}
     end
   end
 
-  defp decode_result(_message, _limit), do: {:error, :invalid_response}
+  defp decode_result(_message, _expected_context, _limit), do: {:error, :invalid_response}
+
+  defp decode_observation(data, limit) do
+    with {:ok, packed} <- decode_packet(data, limit),
+         {:ok, _packet} <- Wire.unpack(packed) do
+      {:ok, packed}
+    end
+  end
 
   defp decode_packet(%{"packet" => encoded} = data, limit)
        when is_binary(encoded) and map_size(data) == 1 do
@@ -157,14 +177,25 @@ defmodule ExGIP.A2A do
   defp decode_packet(_data, _limit), do: {:error, :invalid_packet}
 
   defp bind_sender(raw, peer) do
-    with {:ok, packet} <- Wire.unpack(raw),
-         {:ok, %{"from" => ^peer, "to" => destination} = doc} <- Wire.decode(packet.body) do
-      request_id = doc["id"] || doc["relates_to"]
-      {:ok, "gip-" <> Wire.digest(JSON.encode!([peer, destination, request_id]))}
-    else
+    case packet_context(raw) do
+      {:ok, ^peer, context} -> {:ok, context}
       _ -> {:error, :unauthenticated_or_misaddressed}
     end
   end
+
+  defp packet_context(raw) do
+    with {:ok, packet} <- Wire.unpack(raw),
+         {:ok, %{"from" => peer, "to" => destination} = doc} <- Wire.decode(packet.body),
+         request_id when is_binary(request_id) <- original_id(doc),
+         true <- is_binary(peer) and is_binary(destination) do
+      {:ok, peer, "gip-" <> Wire.digest(JSON.encode!([peer, destination, request_id]))}
+    else
+      _ -> {:error, :invalid_packet}
+    end
+  end
+
+  defp original_id(%{"type" => "event_request", "relates_to" => id}), do: id
+  defp original_id(document), do: document["id"] || document["relates_to"]
 
   defp bind_context(%{"params" => %{"message" => message}}, context_id) do
     if is_nil(message["taskId"]) and message["contextId"] in [nil, context_id],

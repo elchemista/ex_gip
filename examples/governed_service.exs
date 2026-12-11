@@ -1,16 +1,20 @@
 defmodule ExGIP.GovernedServiceExample.Alice do
+  @moduledoc "The sender of the demo's signed GIP request."
   use ExGIP.Service
   @behaviour ExGIP.Governance
 
   identity("https://alice.example")
 
+  @doc "Allows sending requests and observation queries to Animalia."
   @impl true
+  @spec disclose?(ExGIP.document(), term()) :: boolean()
   def disclose?(doc, _context) do
     doc["to"] == "https://animalia.example" and doc["type"] in ~w(request event_request)
   end
 end
 
 defmodule ExGIP.GovernedServiceExample.Animalia do
+  @moduledoc "Receives animal reports and stages their effects after local approval."
   use ExGIP.Service
   @behaviour ExGIP.Governance
 
@@ -51,10 +55,14 @@ defmodule ExGIP.GovernedServiceExample.Animalia do
     handler(:record_report)
   end
 
+  @doc "Allows authenticated callers to read their outcome under the demo policy."
   @impl true
+  @spec disclose?(ExGIP.document(), term()) :: boolean()
   def disclose?(doc, _context), do: doc["type"] == "outcome"
 
+  @doc "Allows Alice's proposal to enter the approval workflow."
   @impl true
+  @spec review(ExGIP.document(), term()) :: ExGIP.Governance.review()
   def review(proposal, _context), do: %{"permit" => proposal["from"] == "https://alice.example"}
 
   defp record_report(request, resources, _context) do
@@ -69,7 +77,11 @@ defmodule ExGIP.GovernedServiceExample.Authorization do
 
   @behaviour ExGIP.Service.Authorization
 
+  @typep subject :: :alice | :bob
+
+  @doc "Recognizes the two loopback-only bearer tokens printed by the demo."
   @impl true
+  @spec authenticate(Plug.Conn.t(), term()) :: {:ok, subject()} | {:error, :unknown_token}
   def authenticate(conn, _context) do
     case Plug.Conn.get_req_header(conn, "authorization") do
       ["Bearer alice-demo"] -> {:ok, :alice}
@@ -78,14 +90,27 @@ defmodule ExGIP.GovernedServiceExample.Authorization do
     end
   end
 
+  @doc "Uses the demo account name to keep Alice and Bob's request IDs in separate scopes."
   @impl true
+  @spec principal(subject(), term()) :: {:ok, String.t()}
   def principal(subject, _context), do: {:ok, Atom.to_string(subject)}
 
+  @doc "Allows both accounts to discover the route, and gives Alice submission permission."
   @impl true
+  @spec authorize(
+          subject(),
+          ExGIP.Service.Authorization.action(),
+          ExGIP.Service.capability(),
+          term()
+        ) ::
+          :ok | {:error, :forbidden}
   def authorize(:bob, :submit, _capability, _context), do: {:error, :forbidden}
   def authorize(_subject, _operation, _capability, _context), do: :ok
 
+  @doc "Resolves Alice's domain identity and her installed relationship with Animalia."
   @impl true
+  @spec proposal(subject(), ExGIP.Service.capability(), term()) ::
+          {:ok, ExGIP.Service.Authorization.proposal()} | {:error, :forbidden}
   def proposal(:alice, _capability, _context) do
     {:ok,
      %{
@@ -94,9 +119,12 @@ defmodule ExGIP.GovernedServiceExample.Authorization do
        relation: %{"id" => "animalia-community", "generation" => 1}
      }}
   end
+
+  def proposal(:bob, _capability, _context), do: {:error, :forbidden}
 end
 
 defmodule ExGIP.GovernedServiceExample.Endpoint do
+  @moduledoc "Mounts public discovery and the governed interfaces on the loopback server."
   use Plug.Router
 
   alias ExGIP.GovernedServiceExample.{Animalia, Authorization}

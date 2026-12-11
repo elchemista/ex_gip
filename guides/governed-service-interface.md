@@ -63,6 +63,8 @@ For a capability that requires authenticated discovery, declare `visibility :pri
 The public Service Card, manifest, payload schema routes and bundle export use
 public capabilities. The gateway retains the full contract and local authorization
 controls which capabilities appear in the authenticated REST and MCP views.
+A public payload schema must resolve using the public schema catalog. Put shared
+definitions in a public schema or inside the public document's `$defs`.
 A card that advertises zero capabilities needs an explicit `:manifest` URL for
 the deployment's access-controlled manifest.
 When moving a previously public capability to private, export the public bundle

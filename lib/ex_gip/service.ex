@@ -78,11 +78,15 @@ defmodule ExGIP.Service do
 
   @doc "Returns the canonical domain ID declared by the service."
   @callback identity() :: String.t()
-  @doc "Returns the manifest to publish when this domain offers capabilities."
+  @doc "Returns the gateway's complete manifest, including private capability contracts."
   @callback manifest() :: ExGIP.document() | nil
   @doc "Returns the declared payload schemas with absolute, versioned IDs."
   @callback schemas() :: [ExGIP.document()]
 
+  @typedoc "The semantic command and examples associated with a capability."
+  @type language :: %{canonical: String.t(), aliases: [String.t()], examples: [String.t()]}
+
+  @typedoc "One declared version of an operation and its application contracts."
   @type capability :: %{
           id: String.t(),
           version: String.t(),
@@ -92,7 +96,19 @@ defmodule ExGIP.Service do
           output_schema: ExGIP.document(),
           governance: ExGIP.document(),
           visibility: :public | :private,
-          language: nil | %{canonical: String.t(), aliases: [String.t()], examples: [String.t()]}
+          language: language() | nil
+        }
+
+  @typedoc "A local interface and its declared options."
+  @type interface :: {:gip | :rest | :websocket | :mcp, keyword()}
+
+  @typedoc "The service metadata used to generate discovery documents."
+  @type discovery :: %{
+          identity: ExGIP.document() | nil,
+          description: String.t() | nil,
+          domains: [String.t()],
+          interfaces: [interface()],
+          catalog: [capability()]
         }
 
   @doc false
@@ -120,6 +136,7 @@ defmodule ExGIP.Service do
   end
 
   @doc "Declares the public domain ID and optional name and type."
+  @spec identity(Macro.t(), Macro.t()) :: Macro.t()
   defmacro identity(id, options \\ []) do
     quote do
       @ex_gip_declarations {:identity, unquote(id), unquote(options)}
@@ -127,6 +144,7 @@ defmodule ExGIP.Service do
   end
 
   @doc "Declares the published endpoint URL."
+  @spec endpoint(Macro.t()) :: Macro.t()
   defmacro endpoint(url) do
     quote do
       @ex_gip_declarations {:endpoint, unquote(url)}
@@ -134,21 +152,31 @@ defmodule ExGIP.Service do
   end
 
   @doc "Describes the service in its discovery card."
+  @spec description(Macro.t()) :: Macro.t()
   defmacro description(value) do
     quote do: @ex_gip_declarations({:description, unquote(value)})
   end
 
-  @doc "Lists the service's discovery domains."
+  @doc "Lists the service's discovery domains as unique names, supplied as strings or atoms."
+  @spec domains(Macro.t()) :: Macro.t()
   defmacro domains(values) do
     quote do: @ex_gip_declarations({:domains, unquote(values)})
   end
 
-  @doc "Declares an interface to mount with `ExGIP.ServicePlug`."
+  @doc """
+  Declares a mountable interface in client preference order.
+
+  Choose `:gip`, `:websocket`, `:rest` or `:mcp`. `:openapi` also selects REST.
+  Use `mode: :standard` for capability-based MCP tools, or `mode: :kinetic`
+  with an application-supplied adapter for semantic tools.
+  """
+  @spec expose(Macro.t(), Macro.t()) :: Macro.t()
   defmacro expose(interface, options \\ []) do
     quote do: @ex_gip_declarations({:expose, {unquote(interface), unquote(options)}})
   end
 
   @doc "Sets the default governance fields for capabilities in this service."
+  @spec governance(Macro.t()) :: Macro.t()
   defmacro governance(do: block) do
     fields = governance_fields(block, __CALLER__)
 
@@ -161,7 +189,10 @@ defmodule ExGIP.Service do
   Declares a capability and its JSON Schemas. Accepts literal schemas, schema
   provider modules and ordinary Elixir expressions evaluated at compilation.
   A `handler` names a public or private function of arity three.
+  Set `visibility :private` to omit the capability from public discovery.
+  Use a `language` block to associate a canonical command, aliases and examples.
   """
+  @spec capability(Macro.t(), Macro.t()) :: Macro.t()
   defmacro capability(id, options) do
     line = __CALLER__.line
 
@@ -255,6 +286,7 @@ defmodule ExGIP.Service do
       def schemas, do: unquote(Macro.escape(schemas))
 
       @doc false
+      @spec __ex_gip_discovery__() :: ExGIP.Service.discovery()
       def __ex_gip_discovery__, do: unquote(Macro.escape(discovery))
 
       unquote_splicing(handlers)
@@ -266,7 +298,7 @@ defmodule ExGIP.Service do
   def catalog(service), do: discovery(service).catalog
 
   @doc "Returns the service's declared interfaces in preference order."
-  @spec interfaces(module()) :: [{atom(), keyword()}]
+  @spec interfaces(module()) :: [interface()]
   def interfaces(service), do: discovery(service).interfaces
 
   @doc "Returns the manifest filtered to capabilities that may be advertised publicly."
@@ -292,7 +324,8 @@ defmodule ExGIP.Service do
     end)
   end
 
-  @doc false
+  @doc "Returns the service's local catalog and metadata for adapters and discovery tooling."
+  @spec discovery(module()) :: discovery()
   def discovery(service) do
     if Code.ensure_loaded?(service) and function_exported?(service, :__ex_gip_discovery__, 0) do
       service.__ex_gip_discovery__()
@@ -354,6 +387,7 @@ defmodule ExGIP.Service do
       for {capability, _, handler, _} <- compiled, handler != nil, do: {capability, handler}
 
     catalog = Enum.map(compiled, fn {_, _, _, entry} -> entry end)
+    validate_public_dependencies!(catalog)
     discovery = Map.merge(discovery, %{identity: identity, catalog: catalog})
     {id, manifest, schemas, handler_clauses(environment.module, manifest, handlers), discovery}
   rescue
@@ -400,6 +434,7 @@ defmodule ExGIP.Service do
   end
 
   @doc false
+  @spec normalize_interfaces!([atom() | {atom(), keyword() | module()}]) :: [interface()]
   def normalize_interfaces!(interfaces) do
     normalized = Enum.map(interfaces, &normalize_interface!/1)
 
@@ -667,8 +702,8 @@ defmodule ExGIP.Service do
   defp payload_schema!(schema, id), do: payload_document!(schema, id)
 
   defp payload_document!(schema, id) do
-    case Wire.decode(JSON.encode!(schema)) do
-      {:ok, document} ->
+    case Wire.encode_object(schema) do
+      {:ok, _bytes, document} ->
         document
         |> adopt("$schema", @draft)
         |> adopt("$id", id)
@@ -676,6 +711,26 @@ defmodule ExGIP.Service do
       {:error, _} ->
         raise ArgumentError, "payload schemas must be JSON objects with unique keys"
     end
+  end
+
+  defp validate_public_dependencies!(catalog) do
+    case Enum.split_with(catalog, &(&1.visibility == :public)) do
+      {[_ | _] = public, [_ | _]} ->
+        schemas = Enum.flat_map(public, &[&1.input_schema, &1.output_schema])
+        Contract.new(schemas)
+        :ok
+
+      _ ->
+        :ok
+    end
+  rescue
+    error in JSV.BuildError ->
+      reraise ArgumentError,
+              [
+                message:
+                  "public payload schemas must resolve within the public catalog: #{Exception.message(error)}"
+              ],
+              __STACKTRACE__
   end
 
   defp adopt(document, field, expected) do

@@ -121,6 +121,11 @@ against the pinned schema and commits the new resource map and outcome in the
 same store transaction. For a capability with an empty effect list, return
 the original resource map.
 
+Both maps must encode as JSON objects with unique keys. An output that cannot
+encode becomes `failed` with `invalid_output`. An unencodable staged resource
+map becomes `failed` with `invalid_handler_result`. Both paths retain the
+previous resource state.
+
 A known local failure returns `{:error, reason}`. The gateway records a failed
 outcome with `local_failure` and retains the original resource state. The public
 event carries a protocol reason code. Keep external effects in a separately

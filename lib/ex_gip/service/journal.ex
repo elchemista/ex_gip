@@ -5,10 +5,21 @@ defmodule ExGIP.Service.Journal do
 
   @scope_prefix "local-service:"
 
+  @typep proposal :: {:ok, ExGIP.Service.Authorization.proposal()} | {:error, term()}
+  @typep operation ::
+           {:submit, String.t(), String.t(), String.t(), ExGIP.document(), proposal(),
+            pos_integer()}
+           | {:status, String.t(), String.t()}
+           | {:advance, String.t(), String.t()}
+           | {:review, String.t(), String.t(), Governance.review()}
+
+  @doc false
   @spec scope(binary()) :: binary()
   def scope(principal), do: @scope_prefix <> Wire.digest(principal)
 
-  @spec operation(map(), tuple()) :: term()
+  @doc false
+  @spec operation(map(), operation()) ::
+          :ok | ExGIP.result(ExGIP.document()) | {:ok, String.t(), ExGIP.document()}
   def operation(state, {:submit, scope, id, capability, input, proposal, ttl}) do
     key = [scope, state.owner, id]
 

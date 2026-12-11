@@ -21,16 +21,24 @@ defmodule ExGIP.Service.Authorization do
   @doc "Resolves a stable, realm-scoped subject key used for request ownership and idempotency."
   @callback principal(subject(), term()) :: {:ok, String.t()} | {:error, term()}
 
-  @doc "Checks capability discovery, submission, or status disclosure for this subject."
+  @typedoc "Independent permissions checked at the service boundary."
+  @type action :: :discover | :submit | :status
+
+  @doc "Checks one permission for this subject and capability version."
   @callback authorize(
               subject(),
-              :discover | :submit | :status,
+              action(),
               ExGIP.Service.capability(),
               term()
             ) ::
               :ok | {:error, term()}
 
-  @doc "Binds the authenticated subject to a GIP domain, purpose and a locally installed relation."
+  @doc """
+  Binds an authenticated subject to a GIP domain, purpose and locally installed relation.
+
+  Resolve the relation ID and generation from trusted host configuration. Return
+  evidence references only when the deployment can review them under that policy.
+  """
   @callback proposal(subject(), ExGIP.Service.capability(), term()) ::
               {:ok, proposal()} | {:error, term()}
 end

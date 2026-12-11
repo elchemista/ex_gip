@@ -3,6 +3,7 @@ defmodule ExGIP.MCP.Standard do
 
   @behaviour ExGIP.MCP.Adapter
 
+  alias ExGIP.MCP.Adapter
   alias ExGIP.Service.OpenAPI
   alias ExGIP.Wire
 
@@ -23,11 +24,15 @@ defmodule ExGIP.MCP.Standard do
   end
 
   @impl true
+  @doc "Lists tools for the visible capability versions and the shared request status tool."
+  @spec tools(Adapter.context()) :: [ExGIP.document()]
   def tools(context) do
     [status_tool() | Enum.map(context.capabilities, &capability_tool/1)]
   end
 
   @impl true
+  @doc "Submits validated arguments or reads a request's status through the governed context."
+  @spec call(String.t(), ExGIP.document(), Adapter.context()) :: Adapter.result()
   def call(@status_tool, %{"request_id" => request_id}, context),
     do: context.status.(request_id)
 

@@ -12,7 +12,15 @@ defmodule ExGIP.Service.CardPlug do
   alias ExGIP.Service
   alias ExGIP.Service.Card
 
+  @typedoc "Card options plus the service module and optional schema publication flag."
+  @type option :: Card.option() | {:service, module()} | {:publish_schemas, boolean()}
+
+  @typedoc "Pre-encoded public documents indexed by their request path."
+  @opaque config :: %{String.t() => binary()}
+
+  @doc "Builds the Service Card and indexes the public payload schemas at startup."
   @impl Plug
+  @spec init([option()]) :: config()
   def init(opts) do
     service = Keyword.fetch!(opts, :service)
     card = Card.build(service, opts)
@@ -20,7 +28,9 @@ defmodule ExGIP.Service.CardPlug do
     Map.put(schemas, Card.path(), JSON.encode!(card))
   end
 
+  @doc "Serves a matching public GET request, or passes the connection to the next Plug."
   @impl Plug
+  @spec call(Plug.Conn.t(), config()) :: Plug.Conn.t()
   def call(%{method: "GET", request_path: path} = conn, config) do
     case Map.fetch(config, path) do
       {:ok, body} ->

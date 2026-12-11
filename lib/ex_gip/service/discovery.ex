@@ -11,6 +11,7 @@ defmodule ExGIP.Service.Discovery do
   alias ExGIP.{Contract, Wire}
   alias ExGIP.Service.Card
 
+  @typedoc "The verified card, pinned contracts and advertised interfaces with absolute URLs."
   @type bundle :: %{
           card: ExGIP.document(),
           manifest: ExGIP.document(),
@@ -18,8 +19,28 @@ defmodule ExGIP.Service.Discovery do
           interfaces: [ExGIP.document()]
         }
 
-  @doc "Fetches and validates contracts from a trusted HTTPS origin."
-  @spec fetch(String.t(), keyword()) :: {:ok, bundle()} | {:error, term()}
+  @typedoc "Discovery trust, transport and document limits."
+  @type option ::
+          {:expected_identity, ExGIP.identity()}
+          | {:get, (String.t() -> {:ok, binary()} | {:error, term()})}
+          | {:max_document_bytes, pos_integer()}
+          | {:max_schema_documents, non_neg_integer()}
+          | {:timeout, pos_integer()}
+          | {:transport_opts, keyword()}
+
+  @doc """
+  Fetches and validates a card and its contracts from a trusted HTTPS origin.
+
+  The origin consists of the scheme, host and optional port. Use
+  `:expected_identity` to pin the canonical GIP domain independently of the
+  network address. Set `:max_document_bytes` or `:max_schema_documents` to change
+  the defaults of one MiB per document and 256 schema documents.
+
+  `:get` may supply a host-owned HTTP binding that returns raw JSON bytes. It
+  receives an absolute URL on the configured origin. If it follows redirects or
+  supplies credentials, the host enforces the same trust boundaries.
+  """
+  @spec fetch(String.t(), [option()]) :: {:ok, bundle()} | {:error, term()}
   def fetch(origin, opts \\ []) do
     with {:ok, origin} <- origin(origin),
          {:ok, card} <- document(origin, Card.path(), opts),
@@ -39,9 +60,17 @@ defmodule ExGIP.Service.Discovery do
   defp origin(url) when is_binary(url) do
     case URI.new(url) do
       {:ok,
-       %URI{scheme: "https", host: host, path: path, userinfo: nil, query: nil, fragment: nil} =
+       %URI{
+         scheme: "https",
+         host: host,
+         port: port,
+         path: path,
+         userinfo: nil,
+         query: nil,
+         fragment: nil
+       } =
            uri}
-      when is_binary(host) and host != "" and path in [nil, "/"] ->
+      when is_binary(host) and host != "" and path in [nil, "/"] and port in 1..65_535 ->
         {:ok, uri}
 
       _ ->

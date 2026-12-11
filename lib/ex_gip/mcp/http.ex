@@ -1,7 +1,14 @@
 defmodule ExGIP.MCP.HTTP do
   @moduledoc false
 
-  alias ExGIP.MCP.Tool
+  alias ExGIP.MCP.{Adapter, Tool}
+
+  @type config :: %{
+          adapter: module(),
+          context: Adapter.context(),
+          resolver: Tool.resolver(),
+          server_info: ExGIP.document()
+        }
 
   @latest "2025-11-25"
   @versions [@latest, "2025-06-18", "2025-03-26"]
@@ -18,12 +25,14 @@ defmodule ExGIP.MCP.HTTP do
     unavailable: "Service unavailable. Check status with the same request ID."
   }
 
-  @spec supported_version?(list(String.t())) :: boolean()
+  @doc "Checks the protocol-version header for the stateless MCP endpoint."
+  @spec supported_version?([String.t()]) :: boolean()
   def supported_version?([]), do: true
   def supported_version?([version]), do: version in @versions
   def supported_version?(_headers), do: false
 
-  @spec handle(map(), map()) :: {pos_integer(), map() | nil}
+  @doc "Handles one decoded JSON-RPC message and returns the HTTP status and optional response."
+  @spec handle(term(), config()) :: {pos_integer(), ExGIP.document() | nil}
   def handle(%{"jsonrpc" => "2.0", "method" => method} = message, config)
       when is_binary(method) do
     params = Map.get(message, "params", %{})
@@ -45,7 +54,8 @@ defmodule ExGIP.MCP.HTTP do
 
   def handle(_message, _config), do: {400, malformed(:invalid_request)}
 
-  @spec malformed(:parse_error | :invalid_request) :: map()
+  @doc "Builds the JSON-RPC error for an invalid or undecodable request."
+  @spec malformed(:parse_error | :invalid_request) :: ExGIP.document()
   def malformed(:parse_error), do: reply(nil, error(-32_700, "Parse error."))
   def malformed(:invalid_request), do: reply(nil, error(-32_600, "Invalid request."))
 
@@ -107,6 +117,7 @@ defmodule ExGIP.MCP.HTTP do
         name: name,
         description: Map.get(descriptor, "description", name),
         input_schema: Map.fetch!(descriptor, "inputSchema"),
+        output_schema: Map.get(descriptor, "outputSchema"),
         resolver: config.resolver,
         handler: fn input ->
           case config.adapter.call(name, input, config.context) do

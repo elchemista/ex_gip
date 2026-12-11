@@ -55,6 +55,31 @@ defmodule ExGIP.A2ATest do
              Client.sync(caller, handle)
   end
 
+  test "correlates A2A receipts to the GIP interaction", ctx do
+    assert {:ok, signed} = ExGIP.send_request(ctx.alpha, ctx.request)
+    packet = Wire.pack(signed)
+    assert {:ok, expected_context} = A2A.context_id(packet)
+
+    request_id = JSON.decode!(ctx.request)["id"]
+    assert {:ok, observation} = ExGIP.event_request(ctx.alpha, @beta, request_id, 1)
+    assert {:ok, ^expected_context} = observation |> Wire.pack() |> A2A.context_id()
+
+    wrong_context = "gip-" <> String.duplicate("0", 64)
+
+    send_rpc = fn outgoing ->
+      reply =
+        A2A.dispatch(ctx.beta, outgoing, :verified_host_credential,
+          authenticate: ctx.authenticate
+        )
+
+      assert reply["result"]["message"]["contextId"] == expected_context
+      {:ok, put_in(reply["result"]["message"]["contextId"], wrong_context)}
+    end
+
+    assert {:error, :invalid_response} = Transport.A2A.exchange(packet, send: send_rpc)
+    assert {:error, :invalid_packet} = Transport.A2A.exchange("bad-packet", send: send_rpc)
+  end
+
   test "preserves the packed bytes and requires transport identity and packet verification",
        ctx do
     assert {:ok, packet} = ExGIP.send_request(ctx.alpha, ctx.request)
@@ -172,6 +197,16 @@ defmodule ExGIP.A2ATest do
 
     no_context = update_in(reply["result"]["message"], &Map.delete(&1, "contextId"))
     assert {:error, :invalid_response} = A2A.decode_response(no_context, "rpc")
+
+    task_bound = put_in(reply["result"]["message"]["taskId"], "host-task")
+    assert {:error, :invalid_response} = A2A.decode_response(task_bound, "rpc")
+
+    no_observation =
+      update_in(reply["result"]["message"]["parts"], fn [part] ->
+        [%{part | "data" => %{"packet" => Base.encode64("malformed")}}]
+      end)
+
+    assert {:error, :invalid_packet} = A2A.decode_response(no_observation, "rpc")
 
     wrong_role = put_in(reply["result"]["message"]["role"], "ROLE_USER")
     assert {:error, :invalid_response} = A2A.decode_response(wrong_role, "rpc")

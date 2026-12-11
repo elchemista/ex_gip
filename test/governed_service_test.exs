@@ -181,6 +181,13 @@ defmodule ExGIP.GovernedServiceTest do
              Discovery.fetch(@origin, get: get, max_schema_documents: 1)
 
     assert {:error, :invalid_origin} = Discovery.fetch("http://intake.example", get: get)
+
+    for port <- [0, 65_536] do
+      assert {:error, :invalid_origin} =
+               Discovery.fetch("#{@origin}:#{port}",
+                 get: fn _ -> flunk("invalid origin sent a request") end
+               )
+    end
   end
 
   test "discovery rejects untrusted contract origins and inconsistent advertisements" do
@@ -214,6 +221,9 @@ defmodule ExGIP.GovernedServiceTest do
              )
 
     assert {:error, :schema_id_mismatch} = request.(card, manifest)
+
+    assert {:error, :invalid_service_card} =
+             request.(%{card | "manifest" => "#{@origin}:0#{@manifest}"}, manifest)
 
     assert {:error, :invalid_service_card} =
              Card.validate(%{

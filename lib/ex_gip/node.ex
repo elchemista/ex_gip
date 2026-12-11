@@ -13,9 +13,16 @@ defmodule ExGIP.Node do
 
   alias ExGIP.{Bundle, HTTP, Service, Worker}
 
+  @typedoc "A service module with optional overrides for one supervised deployment."
   @type options :: module() | {module(), keyword()}
 
-  @doc "Starts the service gateway and its configured OTP children."
+  @doc """
+  Starts the service gateway and its configured listener and inbox worker.
+
+  Deployment options supply the signing seed, governance adapter and peer keys.
+  Pin contracts under `:imports` using service modules, offline directories or
+  bundles returned by `ExGIP.Service.Discovery.fetch/2`.
+  """
   @spec start_link(options()) :: Supervisor.on_start()
   def start_link(arg), do: Supervisor.start_link(__MODULE__, arg)
 
@@ -28,7 +35,9 @@ defmodule ExGIP.Node do
     %{id: {__MODULE__, name}, start: {:erlang, :apply, [start, []]}, type: :supervisor}
   end
 
+  @doc false
   @impl true
+  @spec init(options()) :: {:ok, {Supervisor.sup_flags(), [Supervisor.child_spec()]}}
   def init(arg) do
     {service, options} = configuration(arg)
     name = Keyword.get(options, :name, service)

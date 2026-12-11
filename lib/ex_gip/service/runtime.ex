@@ -11,12 +11,21 @@ defmodule ExGIP.Service.Runtime do
   alias ExGIP.{Service, Wire}
   alias ExGIP.Service.Journal
 
+  @typedoc "Configuration for routing authenticated commands to a service gateway."
+  @type option ::
+          {:service, module()}
+          | {:authorization, module()}
+          | {:gateway, ExGIP.gateway()}
+          | {:context, term()}
+          | {:request_ttl, pos_integer()}
+
+  @typedoc "A local projection with `request_id`, `status`, `sequence` and optional output or reason."
   @type result :: ExGIP.result(ExGIP.document())
   @default_request_ttl 300
   @request_id ~r/\A[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\z/
 
   @doc "Lists capabilities that the authenticated subject is authorized to discover."
-  @spec capabilities(keyword(), term()) :: [Service.capability()]
+  @spec capabilities([option()], Service.Authorization.subject()) :: [Service.capability()]
   def capabilities(opts, subject) do
     opts
     |> Keyword.fetch!(:service)
@@ -24,8 +33,25 @@ defmodule ExGIP.Service.Runtime do
     |> Enum.filter(&(authorize(opts, subject, :discover, &1) == :ok))
   end
 
-  @doc "Records a proposal and advances it through the available governance steps."
-  @spec submit(keyword(), term(), String.t(), String.t(), map(), String.t()) :: result()
+  @doc """
+  Records and advances a proposal under the authenticated caller's stable principal.
+
+  Supply a capability ID, its pinned version, the input object and a caller-chosen
+  request ID. Reusing the ID with the same version and input resumes the original
+  request. Changing the proposal with that ID returns `{:error, :id_conflict}`.
+  A caller with only submission permission receives the original `received`
+  receipt. A caller with status permission can receive a later projection under
+  the gateway's disclosure policy.
+  """
+  @spec submit(
+          [option()],
+          Service.Authorization.subject(),
+          String.t(),
+          String.t(),
+          map(),
+          String.t()
+        ) ::
+          result()
   def submit(opts, subject, id, version, input, request_id) do
     with :ok <- validate_id(request_id),
          {:ok, input} <- object(input),
@@ -53,8 +79,13 @@ defmodule ExGIP.Service.Runtime do
     end
   end
 
-  @doc "Returns the subject's latest authorized outcome for a request ID."
-  @spec status(keyword(), term(), String.t()) :: result()
+  @doc """
+  Returns the subject's latest authorized outcome for an existing request ID.
+
+  Status is a read operation. After a transport timeout, use the same request ID
+  to find out which state the gateway recorded.
+  """
+  @spec status([option()], Service.Authorization.subject(), String.t()) :: result()
   def status(opts, subject, request_id) do
     with :ok <- validate_id(request_id),
          {:ok, scope} <- scope(opts, subject),
@@ -66,8 +97,18 @@ defmodule ExGIP.Service.Runtime do
     end
   end
 
-  @doc "Stores review facts from a trusted local approval workflow for the subject's request."
-  @spec put_review(keyword(), term(), String.t(), ExGIP.Governance.review()) ::
+  @doc """
+  Stores review facts for the subject's exact saved proposal.
+
+  Call this from a trusted local approval workflow. The inbox worker or a repeat
+  submission can advance the request after the decision is saved.
+  """
+  @spec put_review(
+          [option()],
+          Service.Authorization.subject(),
+          String.t(),
+          ExGIP.Governance.review()
+        ) ::
           :ok | {:error, atom()}
   def put_review(opts, subject, request_id, facts) do
     with :ok <- validate_id(request_id), {:ok, scope} <- scope(opts, subject) do
@@ -112,16 +153,12 @@ defmodule ExGIP.Service.Runtime do
     if is_binary(id) and Regex.match?(@request_id, id), do: :ok, else: {:error, :invalid_request}
   end
 
-  defp object(input) when is_map(input) do
-    case Wire.decode(JSON.encode!(input)) do
-      {:ok, object} -> {:ok, object}
+  defp object(input) do
+    case Wire.encode_object(input) do
+      {:ok, _bytes, object} -> {:ok, object}
       _ -> {:error, :invalid_request}
     end
-  rescue
-    _ in [ArgumentError, Protocol.UndefinedError] -> {:error, :invalid_request}
   end
-
-  defp object(_), do: {:error, :invalid_request}
 
   defp authorization(opts), do: Keyword.fetch!(opts, :authorization)
 
