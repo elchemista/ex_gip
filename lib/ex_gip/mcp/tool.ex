@@ -12,7 +12,8 @@ defmodule ExGIP.MCP.Tool do
           name: String.t(),
           description: String.t(),
           input_schema: map(),
-          handler: handler()
+          handler: handler(),
+          resolver: module() | {module(), term()}
         ]
   @opaque t :: %__MODULE__{
             name: String.t(),
@@ -44,7 +45,7 @@ defmodule ExGIP.MCP.Tool do
       name: name,
       description: description,
       input_schema: schema,
-      validator: JSV.build!(schema, formats: true),
+      validator: JSV.build!(schema, formats: true, resolver: Keyword.get(opts, :resolver, [])),
       handler: handler
     }
   end

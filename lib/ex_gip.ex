@@ -139,6 +139,10 @@ defmodule ExGIP do
   @spec manifest(gateway()) :: result(document())
   def manifest(server), do: GenServer.call(server, :manifest)
 
+  @doc "Returns the manifest with the capabilities configured for public discovery."
+  @spec published_manifest(gateway()) :: result(document())
+  def published_manifest(server), do: GenServer.call(server, :published_manifest)
+
   @doc "Installs a locally verified bilateral relationship or closes its generation."
   @spec put_relation(gateway(), document()) :: :ok | {:error, atom()}
   def put_relation(server, relation), do: GenServer.call(server, {:relation, relation})
@@ -180,12 +184,15 @@ defmodule ExGIP do
     peers = Keyword.fetch!(opts, :peers)
     routes = Route.build!(Keyword.get(opts, :routes, []), directory, peers, owner)
 
+    manifest = Enum.find(manifests, &(&1["identity"]["id"] == owner))
+
     state = %{
       schemas: schemas,
       owner: owner,
       directory: directory,
       caps: Map.get(directory, owner, %{}),
-      manifest: Enum.find(manifests, &(&1["identity"]["id"] == owner)),
+      manifest: manifest,
+      published_manifest: Keyword.get(opts, :published_manifest, manifest),
       adapter: adapter,
       context: opts[:context],
       peers: peers,
@@ -212,6 +219,11 @@ defmodule ExGIP do
     {:reply, result, state}
   end
 
+  def handle_call(:published_manifest, _from, state) do
+    manifest = state.published_manifest
+    {:reply, if(manifest, do: {:ok, manifest}, else: {:error, :unknown_manifest}), state}
+  end
+
   def handle_call(message, _from, state) do
     result = Store.transaction(state.store, fn -> operation(message, state) end)
     {:reply, result, state}
@@ -235,6 +247,11 @@ defmodule ExGIP do
 
   defp operation({:status, :outbound, peer, id}, state),
     do: Interaction.status(state, [state.owner, peer, id])
+
+  defp operation({:local_service, owner, operation}, %{owner: owner} = state),
+    do: ExGIP.Service.Journal.operation(state, operation)
+
+  defp operation({:local_service, _owner, _operation}, _state), do: {:error, :unavailable}
 
   defp operation({:relation, relation}, state), do: Governance.install_relation(state, relation)
   defp operation({:review, raw, facts}, state), do: Governance.put_review(state, raw, facts)

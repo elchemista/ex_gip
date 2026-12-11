@@ -83,7 +83,12 @@ defmodule ExGIP.Governance do
   end
 
   defp review_key(state, request, raw) do
-    case Store.request(state.store, [request["from"], request["to"], request["id"]]) do
+    key =
+      Map.get_lazy(state, :local_service_key, fn ->
+        [request["from"], request["to"], request["id"]]
+      end)
+
+    case Store.request(state.store, key) do
       :pruned -> {:error, :retired_request}
       nil -> :ok
       ^raw -> :ok

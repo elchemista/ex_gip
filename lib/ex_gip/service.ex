@@ -49,7 +49,16 @@ defmodule ExGIP.Service do
   ]
   @identity_options [:name, :type]
   @governance_fields [:purpose, :purposes, :relation, :approval, :effect, :effects, :evidence]
-  @capability_fields [:input, :output, :version, :description, :interaction, :handler]
+  @language_fields [:canonical, :aliases, :example]
+  @capability_fields [
+    :input,
+    :output,
+    :version,
+    :description,
+    :interaction,
+    :handler,
+    :visibility
+  ]
   @capability_options [
     :purpose,
     :purposes,
@@ -60,6 +69,8 @@ defmodule ExGIP.Service do
     output: %{type: "object"},
     interaction: :request,
     handler: nil,
+    visibility: :public,
+    language: nil,
     approval: :none,
     effects: [],
     evidence: []
@@ -72,12 +83,34 @@ defmodule ExGIP.Service do
   @doc "Returns the declared payload schemas with absolute, versioned IDs."
   @callback schemas() :: [ExGIP.document()]
 
+  @type capability :: %{
+          id: String.t(),
+          version: String.t(),
+          description: String.t(),
+          interaction: String.t(),
+          input_schema: ExGIP.document(),
+          output_schema: ExGIP.document(),
+          governance: ExGIP.document(),
+          visibility: :public | :private,
+          language: nil | %{canonical: String.t(), aliases: [String.t()], examples: [String.t()]}
+        }
+
   @doc false
   defmacro __using__(options) do
     quote do
       @behaviour ExGIP.Service
       import ExGIP.Service,
-        only: [capability: 2, identity: 1, identity: 2, endpoint: 1, governance: 1]
+        only: [
+          capability: 2,
+          identity: 1,
+          identity: 2,
+          endpoint: 1,
+          governance: 1,
+          description: 1,
+          domains: 1,
+          expose: 1,
+          expose: 2
+        ]
 
       @before_compile ExGIP.Service
       Module.register_attribute(__MODULE__, :ex_gip_capabilities, accumulate: true)
@@ -98,6 +131,21 @@ defmodule ExGIP.Service do
     quote do
       @ex_gip_declarations {:endpoint, unquote(url)}
     end
+  end
+
+  @doc "Describes the service in its discovery card."
+  defmacro description(value) do
+    quote do: @ex_gip_declarations({:description, unquote(value)})
+  end
+
+  @doc "Lists the service's discovery domains."
+  defmacro domains(values) do
+    quote do: @ex_gip_declarations({:domains, unquote(values)})
+  end
+
+  @doc "Declares an interface to mount with `ExGIP.ServicePlug`."
+  defmacro expose(interface, options \\ []) do
+    quote do: @ex_gip_declarations({:expose, {unquote(interface), unquote(options)}})
   end
 
   @doc "Sets the default governance fields for capabilities in this service."
@@ -133,8 +181,16 @@ defmodule ExGIP.Service do
     |> expressions()
     |> Enum.flat_map(fn
       {:governance, _, [[do: body]]} -> governance_fields(body, environment)
+      {:language, _, [[do: body]]} -> [language: language_fields(body, environment)]
       field -> [declaration_field(field, @capability_fields, environment)]
     end)
+  end
+
+  defp language_fields(block, environment) do
+    block
+    |> expressions()
+    |> Enum.map(&declaration_field(&1, @language_fields, environment))
+    |> collect_fields(:example, :examples)
   end
 
   defp governance_fields(block, environment) do
@@ -179,7 +235,7 @@ defmodule ExGIP.Service do
     definitions = Module.get_attribute(owner, :ex_gip_capabilities) |> Enum.reverse()
     declarations = Module.get_attribute(owner, :ex_gip_declarations)
 
-    {identity, manifest, schemas, handlers} =
+    {identity, manifest, schemas, handlers, discovery} =
       compile_service(environment, options, definitions, declarations)
 
     quote do
@@ -198,8 +254,68 @@ defmodule ExGIP.Service do
       @spec schemas() :: [ExGIP.document()]
       def schemas, do: unquote(Macro.escape(schemas))
 
+      @doc false
+      def __ex_gip_discovery__, do: unquote(Macro.escape(discovery))
+
       unquote_splicing(handlers)
     end
+  end
+
+  @doc "Returns the local capability catalog and its resolved JSON Schemas."
+  @spec catalog(module()) :: [capability()]
+  def catalog(service), do: discovery(service).catalog
+
+  @doc "Returns the service's declared interfaces in preference order."
+  @spec interfaces(module()) :: [{atom(), keyword()}]
+  def interfaces(service), do: discovery(service).interfaces
+
+  @doc "Returns the manifest filtered to capabilities that may be advertised publicly."
+  @spec public_manifest(module()) :: ExGIP.document() | nil
+  def public_manifest(service) do
+    manifest = service.manifest()
+
+    if function_exported?(service, :__ex_gip_discovery__, 0) do
+      public = Enum.filter(catalog(service), &(&1.visibility == :public))
+      filter_manifest(manifest, public)
+    else
+      manifest
+    end
+  end
+
+  defp filter_manifest(_, []), do: nil
+
+  defp filter_manifest(manifest, public) do
+    refs = MapSet.new(public, &{&1.id, &1.version})
+
+    Map.update!(manifest, "capabilities", fn capabilities ->
+      Enum.filter(capabilities, &MapSet.member?(refs, {&1["id"], &1["version"]}))
+    end)
+  end
+
+  @doc false
+  def discovery(service) do
+    if Code.ensure_loaded?(service) and function_exported?(service, :__ex_gip_discovery__, 0) do
+      service.__ex_gip_discovery__()
+    else
+      legacy_discovery(service.manifest(), service.schemas())
+    end
+  end
+
+  defp legacy_discovery(manifest, schemas) do
+    index = Map.new(schemas, &{&1["$id"], &1})
+
+    catalog =
+      for cap <- (manifest && manifest["capabilities"]) || [] do
+        catalog_entry(cap, [index[cap["input"]], index[cap["output"]]], :public, nil)
+      end
+
+    %{
+      identity: manifest && manifest["identity"],
+      description: nil,
+      domains: [],
+      interfaces: [],
+      catalog: catalog
+    }
   end
 
   @doc false
@@ -218,7 +334,7 @@ defmodule ExGIP.Service do
   end
 
   defp compile_service(environment, options, definitions, declarations) do
-    {options, defaults} = service_settings(options, declarations)
+    {options, defaults, discovery} = service_settings(options, declarations)
     id = Keyword.fetch!(options, :id)
 
     name =
@@ -229,35 +345,101 @@ defmodule ExGIP.Service do
     validate!(core, "identity", identity, "domain identity")
 
     compiled = Enum.map(definitions, &compile_capability(environment, core, id, defaults, &1))
-    capabilities = Enum.map(compiled, fn {capability, _, _} -> capability end)
-    schemas = Enum.flat_map(compiled, fn {_, schemas, _} -> schemas end)
+    capabilities = Enum.map(compiled, fn {capability, _, _, _} -> capability end)
+    schemas = Enum.flat_map(compiled, fn {_, schemas, _, _} -> schemas end)
     manifest = build_manifest(identity, capabilities, options)
     validate_manifest!(manifest, schemas)
 
-    handlers = for {capability, _, handler} <- compiled, handler != nil, do: {capability, handler}
-    {id, manifest, schemas, handler_clauses(environment.module, manifest, handlers)}
+    handlers =
+      for {capability, _, handler, _} <- compiled, handler != nil, do: {capability, handler}
+
+    catalog = Enum.map(compiled, fn {_, _, _, entry} -> entry end)
+    discovery = Map.merge(discovery, %{identity: identity, catalog: catalog})
+    {id, manifest, schemas, handler_clauses(environment.module, manifest, handlers), discovery}
   rescue
     error in [ArgumentError, KeyError, JSV.BuildError] ->
       declaration_error(environment, environment.line, error)
   end
 
   defp service_settings(options, declarations) do
+    {exposures, declarations} = Keyword.pop_values(declarations_in_order(declarations), :expose)
+
     settings =
       Enum.map(declarations, fn
-        {:identity, id, fields} ->
+        {:identity, {id, fields}} ->
           {:identity, [id: id] ++ Keyword.validate!(fields, @identity_options)}
 
         {field, value} ->
           {field, value}
       end)
-      |> Keyword.validate!([:identity, :endpoint, governance: []])
+      |> Keyword.validate!([:identity, :endpoint, :description, domains: [], governance: []])
 
     identity = Keyword.get(settings, :identity, [])
     endpoint = Keyword.take(settings, [:endpoint])
     options = Keyword.validate!(options ++ identity ++ endpoint, @service_options)
     defaults = Keyword.validate!(settings[:governance], @governance_fields -- [:effect])
-    {options, defaults}
+    domains = tokens(settings[:domains])
+    validate_strings!(domains, "domains")
+    description = settings[:description]
+    if not is_nil(description), do: validate_strings!([description], "description")
+
+    discovery = %{
+      description: description,
+      domains: domains,
+      interfaces: normalize_interfaces!(exposures)
+    }
+
+    {options, defaults, discovery}
   end
+
+  defp declarations_in_order(declarations) do
+    Enum.map(Enum.reverse(declarations), fn
+      {:identity, id, fields} -> {:identity, {id, fields}}
+      declaration -> declaration
+    end)
+  end
+
+  @doc false
+  def normalize_interfaces!(interfaces) do
+    normalized = Enum.map(interfaces, &normalize_interface!/1)
+
+    if Enum.uniq_by(normalized, fn {interface, opts} -> {interface, opts[:mode]} end) !=
+         normalized do
+      raise ArgumentError, "declare each interface or MCP mode once per service mount"
+    end
+
+    normalized
+  end
+
+  defp normalize_interface!(interface) when is_atom(interface),
+    do: normalize_interface!({interface, []})
+
+  defp normalize_interface!({:openapi, options}), do: normalize_interface!({:rest, options})
+
+  defp normalize_interface!({:mcp, adapter}) when is_atom(adapter),
+    do: normalize_interface!({:mcp, adapter: adapter})
+
+  defp normalize_interface!({:mcp, options}) do
+    options = Keyword.validate!(options, [:mode, :adapter, :path, adapter_options: []])
+    mode = Keyword.get(options, :mode, if(options[:adapter], do: :kinetic, else: :standard))
+
+    case {mode, options[:adapter], Keyword.keyword?(options[:adapter_options])} do
+      {:standard, nil, true} ->
+        {:mcp, Keyword.put(options, :mode, mode)}
+
+      {:kinetic, adapter, true} when is_atom(adapter) and not is_nil(adapter) ->
+        {:mcp, Keyword.put(options, :mode, mode)}
+
+      _ ->
+        raise ArgumentError, "MCP requires :standard mode or :kinetic mode with an adapter"
+    end
+  end
+
+  defp normalize_interface!({interface, []}) when interface in [:gip, :rest, :websocket],
+    do: {interface, []}
+
+  defp normalize_interface!(interface),
+    do: raise(ArgumentError, "invalid service interface #{inspect(interface)}")
 
   defp compile_capability(environment, core, owner, defaults, {id, options, line}) do
     override = Keyword.take(options, [:purpose, :purposes])
@@ -293,10 +475,48 @@ defmodule ExGIP.Service do
     ]
 
     handler = validate_handler!(environment.module, options[:handler])
-    {capability, schemas, handler}
+    visibility = options[:visibility]
+
+    unless visibility in [:public, :private],
+      do: raise(ArgumentError, "visibility must be :public or :private")
+
+    entry = catalog_entry(capability, schemas, visibility, language!(options[:language]))
+    {capability, schemas, handler, entry}
   rescue
     error in [ArgumentError, KeyError, Protocol.UndefinedError] ->
       declaration_error(environment, line, error)
+  end
+
+  defp catalog_entry(cap, [input, output], visibility, language) do
+    %{
+      id: cap["id"],
+      version: cap["version"],
+      description: cap["description"],
+      interaction: cap["interaction"],
+      governance: cap["governance"],
+      input_schema: input,
+      output_schema: output,
+      visibility: visibility,
+      language: language
+    }
+  end
+
+  defp language!(nil), do: nil
+
+  defp language!(fields) do
+    options = Keyword.validate!(fields, [:canonical, aliases: [], examples: []])
+    canonical = Keyword.fetch!(options, :canonical)
+    validate_strings!([canonical], "canonical action")
+    validate_strings!(options[:aliases], "action aliases")
+    validate_strings!(options[:examples], "action examples")
+    %{canonical: canonical, aliases: options[:aliases], examples: options[:examples]}
+  end
+
+  defp validate_strings!(values, field) do
+    unless is_list(values) and Enum.all?(values, &(is_binary(&1) and String.trim(&1) != "")) and
+             Enum.uniq(values) == values do
+      raise ArgumentError, "#{field} must contain distinct non-empty strings"
+    end
   end
 
   defp option_names do

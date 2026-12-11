@@ -6,6 +6,10 @@ ExGIP is an Elixir implementation of the Governed Interoperability Protocol.
 One service can request a capability from another. Each service controls its
 own data, approvals and local effects.
 
+The Governed Service Interface profile adds a Service Card and lets an
+`ExGIP.Service` declare REST, OpenAPI, MCP and native GIP interfaces from
+the same capability catalog. [Governed Service Interface guide](guides/governed-service-interface.md)
+
 ## Run the two-node example
 
 From the checkout, run this with Elixir 1.18 or later.

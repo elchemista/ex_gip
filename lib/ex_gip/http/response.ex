@@ -40,7 +40,7 @@ defmodule ExGIP.HTTP.Response do
   end
 
   @spec manifest(GenServer.server()) :: ExGIP.result(map())
-  def manifest(gateway), do: call_gateway(fn -> ExGIP.manifest(gateway) end)
+  def manifest(gateway), do: call_gateway(fn -> ExGIP.published_manifest(gateway) end)
 
   defp call_gateway(function) do
     function.()

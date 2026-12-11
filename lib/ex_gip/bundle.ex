@@ -78,7 +78,7 @@ defmodule ExGIP.Bundle do
   defp declaration(service) do
     if Code.ensure_loaded?(service) and function_exported?(service, :manifest, 0) and
          function_exported?(service, :schemas, 0) do
-      case service.manifest() do
+      case Service.public_manifest(service) do
         nil -> {:error, :no_manifest}
         manifest -> {:ok, %{manifest: manifest, schemas: service.schemas()}}
       end

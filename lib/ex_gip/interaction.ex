@@ -49,7 +49,7 @@ defmodule ExGIP.Interaction do
   defp verify(_, _), do: {:error, :invalid_packet}
 
   defp receive_request(s, r, raw) do
-    key = key(r)
+    key = journal_key(s, r)
 
     with :ok <- Contract.validate(s.schemas, Contract.core("request"), r),
          {:ok, binding} <- bind_request(s, key, raw) do
@@ -57,6 +57,17 @@ defmodule ExGIP.Interaction do
         :new -> record(s, r, raw, 1, "received")
         :existing -> {:ok, JSON.decode!(Store.latest(s.store, key))}
       end
+    end
+  end
+
+  @doc false
+  @spec receive_local(map(), ExGIP.Store.key(), ExGIP.document()) ::
+          ExGIP.result(ExGIP.document())
+  def receive_local(state, key, request) do
+    raw = JSON.encode!(request)
+
+    with :ok <- Journal.document(state.limits, raw) do
+      receive_request(Map.put(state, :local_service_key, key), request, raw)
     end
   end
 
@@ -104,6 +115,12 @@ defmodule ExGIP.Interaction do
 
       raw ->
         previous = state.store |> Store.latest(key) |> JSON.decode!()
+
+        state =
+          if String.starts_with?(sender, "local-service:"),
+            do: Map.put(state, :local_service_key, key),
+            else: state
+
         advance_open(state, raw, previous)
     end
   end
@@ -193,12 +210,14 @@ defmodule ExGIP.Interaction do
 
     with :ok <- Journal.document(s.limits, bytes),
          :ok <- Contract.validate(s.schemas, Contract.core("outcome"), event) do
-      append(s, key(r), event, bytes)
+      append(s, journal_key(s, r), event, bytes)
     end
   end
 
   @spec send_event(map(), ExGIP.identity(), String.t(), pos_integer()) ::
           ExGIP.result(Wire.packet())
+  def send_event(_state, "local-service:" <> _principal, _id, _seq), do: {:error, :unknown_event}
+
   def send_event(s, peer, id, seq) do
     case Store.event(s.store, [peer, s.owner, id], seq) do
       nil -> {:error, :unknown_event}
@@ -279,6 +298,9 @@ defmodule ExGIP.Interaction do
   end
 
   defp key(r), do: [r["from"], r["to"], r["id"]]
+
+  defp journal_key(state, request),
+    do: Map.get_lazy(state, :local_service_key, fn -> key(request) end)
 
   defp lookup(s, r) do
     case get_in(s.directory, [r["to"], r["capability"]]) do

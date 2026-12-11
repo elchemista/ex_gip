@@ -11,7 +11,7 @@ defmodule ExGIP.Node do
 
   use Supervisor
 
-  alias ExGIP.{Bundle, HTTP, Worker}
+  alias ExGIP.{Bundle, HTTP, Service, Worker}
 
   @type options :: module() | {module(), keyword()}
 
@@ -33,7 +33,8 @@ defmodule ExGIP.Node do
     {service, options} = configuration(arg)
     name = Keyword.get(options, :name, service)
     local = service_bundle!(service)
-    bundles = [local | Enum.map(Keyword.get(options, :imports, []), &import!/1)]
+    owner = service.identity()
+    bundles = [local | Enum.map(Keyword.get(options, :imports, []), &import!(&1, owner))]
 
     gateway_options =
       options
@@ -42,7 +43,8 @@ defmodule ExGIP.Node do
       |> Keyword.put_new(:peers, %{})
       |> Keyword.merge(
         name: name,
-        owner: service.identity(),
+        owner: owner,
+        published_manifest: Service.public_manifest(service),
         manifests: bundles |> Enum.map(& &1.manifest) |> Enum.reject(&is_nil/1) |> Enum.uniq(),
         payload_schemas: bundles |> Enum.flat_map(& &1.schemas) |> Enum.uniq()
       )
@@ -72,7 +74,7 @@ defmodule ExGIP.Node do
     end
   end
 
-  defp import!({:directory, path}) when is_binary(path) do
+  defp import!({:directory, path}, _owner) when is_binary(path) do
     case Bundle.load(path) do
       {:ok, bundle} ->
         bundle
@@ -82,7 +84,14 @@ defmodule ExGIP.Node do
     end
   end
 
-  defp import!(module) when is_atom(module), do: service_bundle!(module)
+  defp import!(module, _owner) when is_atom(module), do: service_bundle!(module)
+
+  defp import!(%{manifest: %{"identity" => %{"id" => owner}}}, owner),
+    do: raise(ArgumentError, "a remote bundle cannot use the local GIP identity")
+
+  defp import!(%{manifest: manifest, schemas: schemas}, _owner)
+       when is_map(manifest) and is_list(schemas),
+       do: %{manifest: manifest, schemas: schemas}
 
   defp check_policy!(adapter) do
     with {:module, ^adapter} <- Code.ensure_loaded(adapter),

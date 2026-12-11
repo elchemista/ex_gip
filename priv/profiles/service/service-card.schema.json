@@ -1,0 +1,105 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.gip.example/0.1/service-card.schema.json",
+  "title": "GIP Service Card 0.1",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "specification": {"const": "gip.service/0.1"},
+    "id": {"$ref": "identity.schema.json#/properties/id"},
+    "name": {"$ref": "identity.schema.json#/properties/name"},
+    "description": {"type": "string", "minLength": 1},
+    "type": {"$ref": "#/$defs/token"},
+    "manifest": {"$ref": "#/$defs/httpsReference"},
+    "domains": {
+      "type": "array",
+      "items": {"$ref": "#/$defs/token"},
+      "uniqueItems": true
+    },
+    "capabilities": {
+      "type": "array",
+      "items": {"$ref": "#/$defs/capabilitySummary"},
+      "uniqueItems": true
+    },
+    "interfaces": {
+      "type": "array",
+      "items": {"$ref": "#/$defs/interface"},
+      "minItems": 1,
+      "uniqueItems": true
+    },
+    "governance": {"$ref": "#/$defs/governance"}
+  },
+  "required": ["specification", "id", "name", "type", "manifest", "domains", "capabilities", "interfaces"],
+  "$defs": {
+    "token": {"$ref": "capability.schema.json#/properties/id"},
+    "httpsReference": {
+      "type": "string",
+      "format": "uri-reference",
+      "pattern": "^(?:https://[^/@?#]+(?:/[^?#]*)?|/(?!/)[^?#]*)(?![\\s\\S])"
+    },
+    "wssReference": {
+      "type": "string",
+      "format": "uri-reference",
+      "pattern": "^(?:wss://[^/@?#]+(?:/[^?#]*)?|/(?!/)[^?#]*)(?![\\s\\S])"
+    },
+    "capabilitySummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {"$ref": "capability.schema.json#/properties/id"},
+        "version": {"$ref": "capability.schema.json#/properties/version"},
+        "description": {"$ref": "capability.schema.json#/properties/description"}
+      },
+      "required": ["id", "version", "description"]
+    },
+    "interface": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "protocol": {"$ref": "#/$defs/token"},
+        "transport": {"$ref": "#/$defs/token"},
+        "url": {
+          "anyOf": [{"$ref": "#/$defs/httpsReference"}, {"$ref": "#/$defs/wssReference"}]
+        },
+        "schema": {"$ref": "#/$defs/httpsReference"},
+        "profile": {"$ref": "#/$defs/token"}
+      },
+      "required": ["protocol", "transport", "url"],
+      "allOf": [
+        {
+          "if": {"properties": {"transport": {"const": "https"}}},
+          "then": {"properties": {"url": {"$ref": "#/$defs/httpsReference"}}}
+        },
+        {
+          "if": {"properties": {"transport": {"const": "websocket"}}},
+          "then": {"properties": {"url": {"$ref": "#/$defs/wssReference"}}}
+        },
+        {
+          "if": {"properties": {"protocol": {"const": "rest"}}},
+          "then": {"properties": {"transport": {"const": "https"}}, "required": ["schema"]}
+        },
+        {
+          "if": {"properties": {"protocol": {"const": "mcp"}}},
+          "then": {
+            "properties": {
+              "transport": {"const": "streamable-http"},
+              "profile": {"enum": ["standard", "kinetic"]},
+              "url": {"$ref": "#/$defs/httpsReference"}
+            },
+            "required": ["profile"]
+          }
+        }
+      ]
+    },
+    "governance": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "authority": {"const": "local"},
+        "consent": {"type": "boolean"},
+        "auditable": {"type": "boolean"}
+      },
+      "required": ["authority"]
+    }
+  }
+}
