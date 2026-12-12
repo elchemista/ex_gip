@@ -6,6 +6,11 @@ defmodule ExGIP.MCPTest do
 
   @object %{"type" => "object", "additionalProperties" => false}
 
+  test "stdio advertises the installed ExGIP release by default" do
+    assert ExGIP.version() == to_string(Application.spec(:ex_gip, :vsn))
+    assert MCP.new(tools: []).server_info["version"] == ExGIP.version()
+  end
+
   test "advertise tools only after negotiation and preserve Unicode" do
     echo =
       Tool.new(

@@ -38,6 +38,42 @@ defmodule ExGIP.Interaction do
     end
   end
 
+  # Check the packed size before decoding and bind the signed response to
+  # the exact query before it can change any journal.
+  @spec ingest_event(map(), binary(), ExGIP.identity(), String.t(), pos_integer()) ::
+          ExGIP.result(ExGIP.document())
+  def ingest_event(state, packed, peer, id, sequence) do
+    with {:ok, packet} <- unpack(state, packed),
+         {:ok, doc} <- verify(state, packet) do
+      case doc do
+        %{"type" => "outcome", "from" => ^peer, "relates_to" => ^id, "sequence" => ^sequence} ->
+          receive_outcome(state, doc, packet.body)
+
+        _ ->
+          {:error, :unexpected_transport_response}
+      end
+    end
+  end
+
+  @spec receipt_status(map(), Store.key(), binary()) :: ExGIP.result(ExGIP.document() | nil)
+  def receipt_status(state, key, digest) do
+    case Store.request(state.store, key) do
+      nil ->
+        {:error, :unknown_request}
+
+      :pruned ->
+        {:error, :retired_request}
+
+      raw ->
+        if Wire.digest(raw) == digest do
+          latest = Store.latest(state.store, key)
+          {:ok, latest && JSON.decode!(latest)}
+        else
+          {:error, :receipt_mismatch}
+        end
+    end
+  end
+
   defp unpack(state, bytes) do
     with :ok <- Journal.packet(state.limits, bytes), do: Wire.unpack(bytes)
   end
@@ -219,7 +255,7 @@ defmodule ExGIP.Interaction do
     do: {:error, :external_effect_unavailable}
 
   def external(s, {:release, sender, id}) do
-    with {:ok, event, raw, request} <- external_request(s, sender, id, "admitted"),
+    with {:ok, event, raw, request} <- admitted_request(s, sender, id),
          :ok <- authorize_release(s, request, raw, event),
          {:ok, attempt} <-
            record(s, request, raw, event["sequence"] + 1, "uncertain", "awaiting_observation") do
@@ -228,20 +264,59 @@ defmodule ExGIP.Interaction do
   end
 
   def external(s, {:resolve, sender, id, digest, result}) do
-    with {:ok, event, raw, request} <- external_request(s, sender, id, "uncertain"),
-         true <- event["request_digest"] == digest do
-      settle(s, request, raw, event["sequence"] + 1, result)
-    else
-      false -> {:error, :receipt_mismatch}
-      error -> error
-    end
-  end
-
-  defp external_request(s, sender, id, expected) do
     key = [sender, s.owner, id]
 
     case status(s, key) do
-      {:ok, %{"status" => ^expected} = event} ->
+      {:ok, %{"status" => state, "request_digest" => stored}}
+      when state in ["uncertain", "completed", "failed"] and stored != digest ->
+        {:error, :receipt_mismatch}
+
+      {:ok, %{"status" => "uncertain", "sequence" => sequence}} ->
+        raw = Store.request(s.store, key)
+        settle(s, JSON.decode!(raw), raw, sequence + 1, result)
+
+      {:ok, %{"status" => terminal} = event} when terminal in ["completed", "failed"] ->
+        replay_settlement(s.store, key, event, result)
+
+      {:ok, _} ->
+        {:error, :invalid_transition}
+
+      error ->
+        error
+    end
+  end
+
+  # A repeated acknowledgement can outlive the handler and the active contract.
+  # Only an actual handoff followed by this exact result is a replay.
+  defp replay_settlement(store, key, event, result) do
+    digest = event["request_digest"]
+
+    with true <- same_result?(event, result),
+         raw when is_binary(raw) <- Store.event(store, key, event["sequence"] - 1),
+         %{
+           "status" => "uncertain",
+           "reason" => "awaiting_observation",
+           "request_digest" => ^digest
+         } <-
+           JSON.decode!(raw) do
+      {:ok, event}
+    else
+      _ -> {:error, :invalid_transition}
+    end
+  end
+
+  defp same_result?(%{"status" => "failed", "reason" => "provider_failure"}, :failed), do: true
+
+  defp same_result?(%{"status" => "completed", "output" => original}, {:ok, output}),
+    do: match?({:ok, _, ^original}, Wire.encode_object(output))
+
+  defp same_result?(_, _), do: false
+
+  defp admitted_request(s, sender, id) do
+    key = [sender, s.owner, id]
+
+    case status(s, key) do
+      {:ok, %{"status" => "admitted"} = event} ->
         raw = Store.request(s.store, key)
         {:ok, event, raw, JSON.decode!(raw)}
 
@@ -273,10 +348,13 @@ defmodule ExGIP.Interaction do
   end
 
   defp settle(s, request, raw, seq, {:ok, output}) do
-    with {:ok, cap} <- lookup(s, request),
+    # The historical contract remains valid for an effect already handed off.
+    # Retirement or revocation blocks new releases, never a provider receipt.
+    with {:ok, cap} <- Map.fetch(s.caps, request["capability"]),
          {:ok, validated} <- validated_output(s.schemas, cap["output"], output) do
       record(s, request, raw, seq, "completed", nil, validated)
     else
+      :error -> {:error, :unknown_capability}
       {:error, "invalid_output"} -> {:error, :invalid_output}
       error -> error
     end

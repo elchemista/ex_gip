@@ -9,7 +9,7 @@ request and checks that policy again before execution.
 | --- | --- |
 | `c:ExGIP.Governance.disclose?/2` | Returns `true` for the specific document the local gateway may send. ExGIP calls it for signed requests, signed event requests and outgoing outcomes, including retries. |
 | `c:ExGIP.Governance.review/2` | Optionally returns current local permission and verified evidence. A stored review for the exact request body takes precedence. |
-| `c:ExGIP.Governance.execute/3` | Stages a result and a new resource map for an admitted request. |
+| `c:ExGIP.Governance.execute/3` | Stages a result and a resource map, returns a local failure or selects an external handoff with `:external`. |
 
 Use the service's own callbacks and generated handlers for a policy that belongs
 to that service. Configure `adapter: Beta.Policy` to call a separate
@@ -128,6 +128,84 @@ previous resource state.
 
 A known local failure returns `{:error, reason}`. The gateway records a failed
 outcome with `local_failure` and retains the original resource state. The public
-event carries a protocol reason code. Keep external effects in a separately
-recoverable workflow that can correlate, deduplicate and reconcile them.
-[Store adapter contract](store-adapters.md)
+event carries a protocol reason code. [Store adapter contract](store-adapters.md)
+
+## External effects
+
+A remote GIP request can require work in another system. The application
+chooses the provider, enforces its business rules and verifies the provider's
+evidence. ExGIP records the handoff and its eventual outcome.
+
+For a capability with a nonempty `governance.effects` list, a static handler
+can select this path by returning `:external`. A runtime
+`ExGIP.Service.Binding` can return the same value. For example, the following
+clause replaces the local allocation handler above when a provider owns the
+allocation.
+
+```elixir
+def execute(%{"capability" => "allocation.request@1.0"}, _resources, _context),
+  do: :external
+```
+
+Keep this decision free of I/O. Both an advance and a release can evaluate
+the handler. Local service requests and capabilities without declared effects
+cannot use this handoff. They must stage local work in the transaction.
+
+### Release once
+
+Start the gateway with a persistent [store](storage.md) and
+`external_worker: worker_pid`. The PID identifies a trusted application
+process. Calls to release or reconcile from another process, including a task
+spawned by the worker, return `{:error, :forbidden}`. When replacing the worker,
+restart the gateway with the new PID and the same journal.
+
+After the request reaches `admitted`, ordinary advances leave an eligible
+external request there. The application worker can now release it.
+
+```elixir
+case ExGIP.release_external(gateway, peer, id) do
+  {:ok, %{effect_id: digest, request: request}} ->
+    submit_to_provider(request, idempotency_key: digest)
+
+  {:error, reason} ->
+    handle_release_error(peer, id, reason)
+end
+```
+
+The gateway checks the current deadline, relationship, permission, evidence,
+approval, capability and handler. It needs two remaining event slots for
+`uncertain` and the final outcome. A successful release commits `uncertain`
+with reason `awaiting_observation` before returning the original request and
+its digest. A second release returns `:invalid_transition`.
+
+Only the success branch above contacts the provider. Use the digest as a
+stable provider key and retain enough information to verify a later lookup.
+A timeout or crash can leave the journal uncertain even if the provider has
+already completed the operation. [Recover outstanding lookups](interaction-lifecycle.md#recover-a-released-effect-on-the-receiver)
+
+### Confirm a result
+
+After authenticating a provider response and checking its binding to this
+operation, the configured worker can record success.
+
+```elixir
+result = {:ok, %{"allocation_ref" => provider_reference}}
+ExGIP.reconcile_external(gateway, peer, id, digest, result)
+```
+
+Use `:failed` only for a confirmed provider failure. ExGIP records
+`failed` with reason `provider_failure`. A timeout, missing response or
+inconclusive lookup must leave the interaction uncertain. ExGIP trusts the
+worker's verification and validates a successful output against the original
+capability's schema.
+
+| Situation | Gateway behavior |
+| --- | --- |
+| The capability is disabled or the relationship closes before release. | A previously admitted proposal no longer passes the release check. The next advance applies the current policy. |
+| A runtime capability version is retired. | New requests for that version are declined. Existing requests keep their historical contract. |
+| Policy changes after a successful release. | The worker can still report what happened. Even a disabled capability retains its historical output contract in the runtime registry. Outgoing events remain subject to disclosure policy. |
+| The digest differs from the released request. | `:receipt_mismatch` leaves the recorded state unchanged. |
+| A success has invalid output, or the result is unconfirmed. | `:invalid_output` or `:unconfirmed_result` leaves the attempt uncertain. Preserve historical schemas across restarts. A missing contract returns `:unknown_capability` for success. |
+| The acknowledgement of reconciliation is lost. | Repeat `reconcile_external/5` with the same digest and result. The gateway returns the retained terminal event without appending another observation. |
+| A different terminal result is reported or the completion was local. | `:invalid_transition` prevents a replacement. |
+| Retention already removed the terminal transcript. | `:retired_request` preserves replay protection. Use the application's own audit records for older evidence. |

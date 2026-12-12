@@ -264,7 +264,15 @@ defmodule ExGIP.ServicePlugTest do
       "capabilities" => %{}
     }
 
-    assert %{"result" => %{"protocolVersion" => ^version, "capabilities" => %{"tools" => %{}}}} =
+    release = ExGIP.version()
+
+    assert %{
+             "result" => %{
+               "protocolVersion" => ^version,
+               "capabilities" => %{"tools" => %{}},
+               "serverInfo" => %{"version" => ^release}
+             }
+           } =
              rpc(config, "/mcp", "initialize", params, "alice")
 
     initialized = %{"jsonrpc" => "2.0", "method" => "notifications/initialized"}

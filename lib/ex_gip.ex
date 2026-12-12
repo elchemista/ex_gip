@@ -20,12 +20,18 @@ defmodule ExGIP do
     Wire
   }
 
+  @version Mix.Project.config()[:version]
+
   @type identity :: String.t()
   @type document :: %{String.t() => term()}
   @type gateway :: GenServer.server()
   @type result(value) :: {:ok, value} | {:error, atom()}
 
   alias ExGIP.Service.{Activation, Registry, Revision}
+
+  @doc "Returns the ExGIP package version. The GIP wire protocol is versioned independently."
+  @spec version() :: String.t()
+  def version, do: @version
 
   @doc "Starts a gateway with its own identity, database, trusted keys and local governance adapter."
   @spec start_link(keyword()) :: GenServer.on_start()
@@ -56,6 +62,17 @@ defmodule ExGIP do
   @doc "Verifies a packet and records its observation. The returned document is local to this domain."
   @spec ingest(gateway(), Wire.packet() | binary()) :: result(document())
   def ingest(server, packet), do: GenServer.call(server, {:ingest, packet})
+
+  @doc false
+  @spec ingest_event(gateway(), binary(), identity(), String.t(), pos_integer()) ::
+          result(document())
+  def ingest_event(server, packed, peer, id, sequence),
+    do: GenServer.call(server, {:ingest_event, packed, peer, id, sequence})
+
+  @doc false
+  @spec receipt_status(gateway(), identity(), String.t(), binary()) :: result(document() | nil)
+  def receipt_status(server, peer, id, digest),
+    do: GenServer.call(server, {:receipt_status, peer, id, digest})
 
   @doc """
   Submits input through a named route. Save the returned handle to sync or retry.
@@ -128,6 +145,8 @@ defmodule ExGIP do
   @doc """
   Records confirmed provider truth for a released attempt. An unknown result must
   remain uncertain. Only the configured worker may report completion or failure.
+  Repeating the same digest and confirmed result returns the retained terminal
+  event without appending another event. A different result is rejected.
   """
   @spec reconcile_external(
           gateway(),
@@ -167,29 +186,32 @@ defmodule ExGIP do
   Pass the last handle under `:after` to scan the next page. Defaults to 32 entries.
   """
   @spec pending(gateway(), keyword()) :: [ExGIP.Handle.t()]
-  def pending(server, opts \\ []) do
-    limit = Keyword.get(opts, :limit, 32)
-    cursor = Keyword.get(opts, :after)
-
-    if not (is_integer(limit) and limit in 1..1000),
-      do: raise(ArgumentError, "pending limit must be in 1..1000")
-
-    GenServer.call(server, {:pending, cursor, limit})
-  end
+  def pending(server, opts \\ []), do: page(server, :pending, opts)
 
   @doc """
   Pages inbound attempts requiring provider lookup, separately from pending work.
   Use `status/4` to read each request digest. Never dispatch these handles again.
   """
   @spec uncertain(gateway(), keyword()) :: [Handle.t()] | {:error, :unsupported_store}
-  def uncertain(server, opts \\ []) do
+  def uncertain(server, opts \\ []), do: page(server, :uncertain, opts)
+
+  defp page(server, operation, opts) do
     limit = Keyword.get(opts, :limit, 32)
+    cursor = Keyword.get(opts, :after)
 
-    if not (is_integer(limit) and limit in 1..1000),
-      do: raise(ArgumentError, "uncertain limit must be in 1..1000")
+    unless is_integer(limit) and limit in 1..1000,
+      do: raise(ArgumentError, "#{operation} limit must be in 1..1000")
 
-    GenServer.call(server, {:uncertain, Keyword.get(opts, :after), limit})
+    unless is_nil(cursor) or valid_cursor?(cursor),
+      do: raise(ArgumentError, "#{operation} cursor must be a handle with a peer and request ID")
+
+    GenServer.call(server, {operation, cursor, limit})
   end
+
+  defp valid_cursor?(%{peer: peer, id: id}),
+    do: is_binary(peer) and peer != "" and is_binary(id) and id != ""
+
+  defp valid_cursor?(_), do: false
 
   @doc "Returns the configured local capability manifest, or an error for a caller-only gateway."
   @spec manifest(gateway()) :: result(document())
@@ -396,6 +418,12 @@ defmodule ExGIP do
 
   defp operation({:event_request, peer, id, seq}, state),
     do: EventRequest.sign(state, peer, id, seq)
+
+  defp operation({:ingest_event, packed, peer, id, sequence}, state),
+    do: Interaction.ingest_event(state, packed, peer, id, sequence)
+
+  defp operation({:receipt_status, peer, id, digest}, state),
+    do: Interaction.receipt_status(state, [state.owner, peer, id], digest)
 
   defp operation({:ingest, packet}, state), do: Interaction.ingest(state, packet)
   defp operation({:send_request, raw}, state), do: Interaction.send_request(state, raw)

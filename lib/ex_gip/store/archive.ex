@@ -92,9 +92,10 @@ defmodule ExGIP.Store.Archive do
     end
   end
 
-  defp events(_, _, {:inline, head, _, items}), do: {:ok, head, items}
+  defp events(_, _, {:inline, {count, _, _} = head, _, items}) when length(items) == count,
+    do: {:ok, head, items}
 
-  defp events(store, key, {count, _, _} = head) when count <= @max_events do
+  defp events(store, key, {count, _, _} = head) when count in 1..@max_events do
     gather(store, key, head, 1, @max_bytes, [])
   end
 
@@ -105,8 +106,14 @@ defmodule ExGIP.Store.Archive do
   defp gather(_, _, {count, _, _} = head, n, _, acc) when n > count, do: {:ok, head, acc}
 
   defp gather(store, key, head, n, budget, acc) do
-    {raw, id} = item = store.adapter.get(store, {:event, key, n})
-    gather(store, key, head, n + 1, budget - byte_size(raw) - byte_size(id), [item | acc])
+    case store.adapter.get(store, {:event, key, n}) do
+      {raw, id} = item when is_binary(raw) and is_binary(id) ->
+        gather(store, key, head, n + 1, budget - byte_size(raw) - byte_size(id), [item | acc])
+
+      _ ->
+        # An incomplete older transcript must not block an unrelated completion.
+        :skip
+    end
   end
 
   defp remove_indexes(store, key, events) do
@@ -121,7 +128,8 @@ defmodule ExGIP.Store.Archive do
 
   @spec encode(binary(), [{binary(), binary()}]) :: {:ok, binary()} | :skip
   def encode(raw, events) do
-    with true <- :erlang.external_size({raw, events}) <= @max_bytes,
+    with true <- valid?(raw, events),
+         true <- :erlang.external_size({raw, events}) <= @max_bytes,
          <<131, 80, _::binary>> = data <- :erlang.term_to_binary({raw, events}, compressed: 3) do
       {:ok, data}
     else
@@ -132,7 +140,22 @@ defmodule ExGIP.Store.Archive do
   # Only adapter-generated compressed external terms of binaries and lists
   # enter this path. Never process incoming wire bytes as an external term.
   @spec unpack(binary()) :: {binary(), [{binary(), binary()}]}
-  def unpack(<<131, 80, size::32, _::binary>> = data) when size <= @max_bytes do
-    :erlang.binary_to_term(data, [:safe])
+  def unpack(<<131, 80, size::32, _::binary>> = data)
+      when size <= @max_bytes and byte_size(data) <= @max_bytes do
+    with {{raw, events}, used} when used == byte_size(data) <-
+           :erlang.binary_to_term(data, [:safe, :used]),
+         true <- valid?(raw, events) do
+      {raw, events}
+    else
+      _ -> raise ArgumentError, "invalid journal archive"
+    end
   end
+
+  def unpack(_), do: raise(ArgumentError, "invalid journal archive")
+
+  defp valid?(raw, events) when is_binary(raw) and length(events) in 1..@max_events do
+    Enum.all?(events, &match?({body, id} when is_binary(body) and is_binary(id), &1))
+  end
+
+  defp valid?(_, _), do: false
 end

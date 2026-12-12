@@ -426,7 +426,7 @@ defmodule ExGIP.ServicePlug do
           adapter: endpoint.adapter,
           context: context,
           resolver: config.resolver,
-          server_info: %{"name" => title(config), "version" => "0.1.0"}
+          server_info: %{"name" => title(config), "version" => ExGIP.version()}
         })
 
       if is_nil(reply),

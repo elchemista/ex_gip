@@ -113,4 +113,4 @@ A managed Spectre agent prepares a scoped proposal. A local GAM approval
 allows it to submit through the gateway. A separate supervised activity
 uses the handle to retrieve verified observations. The recipient checks
 its own policy before acting.
-[Tool implementation](../examples/spectre/lib/tool.ex) · [Observation activity](../examples/spectre/lib/observer.ex)
+[Tool implementation](https://github.com/elchemista/spectre_gip/blob/db4f5aa69191efddae6e296779fa85307052c248/lib/spectre_gip/tool.ex) · [Observation activity](https://github.com/elchemista/spectre_gip/blob/db4f5aa69191efddae6e296779fa85307052c248/lib/spectre_gip/observer.ex)

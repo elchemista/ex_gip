@@ -29,6 +29,17 @@ defmodule ExGIP.StorageLifecycleTest do
     end
   end
 
+  defmodule External do
+    @moduledoc false
+    @behaviour ExGIP.Governance
+
+    @impl true
+    defdelegate disclose?(doc, context), to: Example
+
+    @impl true
+    def execute(_proposal, _resources, _context), do: :external
+  end
+
   defmodule LargeOutcome do
     @moduledoc false
     @behaviour ExGIP.Governance
@@ -82,6 +93,82 @@ defmodule ExGIP.StorageLifecycleTest do
     {:ok, %{"status" => "completed"}} = ExGIP.advance(beta, @alpha, handle.id)
     {:ok, %{"status" => "completed"}} = Client.sync(client, handle)
     handle
+  end
+
+  test "redelivery recovers only the original external result, including after archival and restart",
+       c do
+    alpha = gateway(@alpha, c, store: :ets)
+    opts = [store: {:sqlite, hot_requests: 1}, adapter: External, external_worker: self()]
+    beta = gateway(@beta, c, opts)
+    client = Client.new(alpha, {Transport.Local, beta})
+
+    completed = {:ok, %{"allocation_ref" => "ref-delivered"}}
+
+    receipts =
+      for {id, result} <- [{"delivered", completed}, {"failed", :failed}, {"recent", :failed}] do
+        raw = request(id)
+        authorized(beta, raw)
+        assert {:ok, _} = Client.submit(client, raw)
+        assert {:ok, %{"status" => "admitted"}} = ExGIP.advance(beta, @alpha, id)
+        assert {:ok, %{effect_id: digest}} = ExGIP.release_external(beta, @alpha, id)
+
+        assert {:ok, %{"sequence" => 4} = event} =
+                 ExGIP.reconcile_external(beta, @alpha, id, digest, result)
+
+        {id, digest, result, event}
+      end
+
+    assert %{archived_requests: 2, events: 12} = ExGIP.store_stats(beta)
+    stop_supervised!(@beta)
+    beta = gateway(@beta, c, opts)
+
+    for {id, digest, result, event} <- receipts do
+      assert {:error, :invalid_transition} = ExGIP.release_external(beta, @alpha, id)
+      assert {:ok, ^event} = ExGIP.reconcile_external(beta, @alpha, id, digest, result)
+
+      assert {:error, :receipt_mismatch} =
+               ExGIP.reconcile_external(beta, @alpha, id, "unrelated", result)
+
+      assert {:error, :invalid_transition} =
+               ExGIP.reconcile_external(
+                 beta,
+                 @alpha,
+                 id,
+                 digest,
+                 {:ok, %{"allocation_ref" => "changed"}}
+               )
+
+      assert {:ok, ^event} = ExGIP.status(beta, :inbound, @alpha, id)
+    end
+
+    assert %{archived_requests: 2, events: 12} = ExGIP.store_stats(beta)
+    assert [] == ExGIP.uncertain(beta)
+    assert {:ok, 3} = ExGIP.prune(beta, before: @now)
+    [{id, digest, result, _} | _] = receipts
+    assert {:error, :retired_request} = ExGIP.reconcile_external(beta, @alpha, id, digest, result)
+  end
+
+  test "a local completion cannot be claimed as an external handoff", c do
+    alpha = gateway(@alpha, c, store: :ets)
+    beta = gateway(@beta, c, store: :ets, external_worker: self())
+    client = Client.new(alpha, {Transport.Local, beta})
+    body = request("local")
+    handle = completed(client, beta, body)
+    assert {:ok, %{"output" => output}} = Client.status(client, handle)
+
+    assert {:error, :invalid_transition} =
+             ExGIP.reconcile_external(beta, @alpha, handle.id, Wire.digest(body), {:ok, output})
+  end
+
+  test "invalid page cursors are rejected before reaching the gateway", c do
+    beta = gateway(@beta, c, store: :ets)
+
+    for cursor <- [:bad, %{peer: @alpha}, %ExGIP.Handle{peer: @alpha, id: nil}] do
+      assert_raise ArgumentError, fn -> ExGIP.pending(beta, after: cursor) end
+      assert_raise ArgumentError, fn -> ExGIP.uncertain(beta, after: cursor) end
+    end
+
+    assert [] = ExGIP.uncertain(beta)
   end
 
   test "custom adapter honours a hard quota and preserves retired keys", c do

@@ -4,7 +4,7 @@ defmodule ExGIP.MixProject do
   def project do
     [
       app: :ex_gip,
-      version: "0.1.0",
+      version: "0.1.1",
       elixir: "~> 1.18",
       deps: deps(),
       dialyzer: [plt_add_apps: [:mnesia, :mix]],
@@ -18,7 +18,12 @@ defmodule ExGIP.MixProject do
 
   defp docs do
     groups = [
-      "Get started": ["README.md", "guides/overview.md", "guides/guida-pratica.md"],
+      "Get started": [
+        "README.md",
+        "guides/overview.md",
+        "guides/guida-pratica.md",
+        "CHANGELOG.md"
+      ],
       "Use ExGIP": [
         "guides/declarative-services.md",
         "guides/service-dsl.md",

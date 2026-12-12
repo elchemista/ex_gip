@@ -280,8 +280,20 @@ defmodule ExGIP.Store.KeyValue do
     # every next/2 call with the growing transaction write set.
     rows = due(store, :prune, before, limit)
     reviews = due(store, :review_expiry, before, limit)
-    Enum.each(rows, &purge_transcript(store, &1))
-    Enum.each(reviews, fn {:review_expiry, {_, digest}, nil} -> delete_review(store, digest) end)
+
+    # Expire independent reviews first. If none remain we can retire a whole
+    # archive without unpacking or hashing its body. Update the shared row
+    # of counters just once for the whole transaction.
+    unless rows == [] and reviews == [] do
+      counts =
+        Enum.reduce(reviews, counters(store), fn {:review_expiry, {_, digest}, nil}, counts ->
+          delete_review(store, digest, counts)
+        end)
+
+      counts = Enum.reduce(rows, counts, &purge_transcript(store, &1, &2))
+      :ok = put(store, @counters, counts)
+    end
+
     length(rows)
   end
 
@@ -324,15 +336,15 @@ defmodule ExGIP.Store.KeyValue do
   defp review_record(store, digest), do: get(store, {:review, digest, nil})
   defp review_index(expires_at, digest), do: {:review_expiry, {expires_at, digest}, nil}
 
-  defp delete_review(store, digest) do
+  defp delete_review(store, digest, counts) do
     case review_record(store, digest) do
       {_, expires_at} ->
         :ok = delete(store, {:review, digest, nil})
         :ok = delete(store, review_index(expires_at, digest))
-        count(store, :reviews, -1)
+        %{counts | reviews: counts.reviews - 1}
 
       nil ->
-        :ok
+        counts
     end
   end
 
@@ -346,20 +358,19 @@ defmodule ExGIP.Store.KeyValue do
 
   defp update_pending(store, [sender, recipient, id], previous, status)
        when recipient == store.owner do
-    uncertain = {:uncertain, {recipient, [sender, id]}, nil}
-    if status == "uncertain", do: put(store, uncertain, true)
-    if match?({_, "uncertain", _}, previous), do: delete(store, uncertain)
-    key = {:pending, {recipient, [sender, id]}, nil}
+    entry = {recipient, [sender, id]}
+    was_uncertain = match?({_, "uncertain", _}, previous)
     was_open = match?({_, old, _} when old in @open, previous)
 
-    case {was_open, status in @open} do
-      {false, true} -> put(store, key, true)
-      {true, false} -> delete(store, key)
-      _ -> :ok
-    end
+    update_index(store, {:uncertain, entry, nil}, was_uncertain, status == "uncertain")
+    update_index(store, {:pending, entry, nil}, was_open, status in @open)
   end
 
   defp update_pending(_, _, _, _), do: :ok
+
+  defp update_index(store, key, false, true), do: put(store, key, true)
+  defp update_index(store, key, true, false), do: delete(store, key)
+  defp update_index(_, _, _, _), do: :ok
 
   defp update_terminal(store, key, previous, status, observed_at) do
     case previous do
@@ -370,20 +381,23 @@ defmodule ExGIP.Store.KeyValue do
     if status in @terminal, do: Archive.track(store, {:prune, {observed_at, key}, nil})
   end
 
-  defp purge_transcript(store, {:prune, {_, key}, nil} = index) do
-    digest = store |> request(key) |> Wire.digest()
-
-    :ok = delete_review(store, digest)
-
+  defp purge_transcript(store, {:prune, {_, key}, nil} = index, counts) do
     latest = get(store, {:latest, key, nil})
+    counts = purge_review(store, key, latest, counts)
     {sequence, _, _} = header(latest)
     if match?({n, _, _} when is_integer(n), latest), do: purge_indexed(store, key, sequence)
 
     :ok = delete(store, {:latest, key, nil})
     :ok = Archive.forget(store, index)
     :ok = put(store, {:request, key, nil}, :pruned)
-    :ok = count(store, :events, -sequence)
-    count(store, :tombstones, 1)
+    %{counts | events: counts.events - sequence, tombstones: counts.tombstones + 1}
+  end
+
+  defp purge_review(_, _, _, %{reviews: 0} = counts), do: counts
+
+  defp purge_review(store, key, latest, counts) do
+    body = archived_request(latest) || get(store, {:request, key, nil})
+    delete_review(store, Wire.digest(body), counts)
   end
 
   defp purge_indexed(store, key, sequence) do

@@ -40,29 +40,30 @@ The gateway opens the table and waits for it when it starts. Keep the table name
 
 ## Compact transcripts
 
-ETS stores a short transcript in the same row as its latest observation. The
-limit is eight events and 8,192 bytes of event bodies plus event IDs. Crossing
-either limit moves the entire transcript to indexed rows in the same
-transaction. Event order, signatures, IDs and replay checks stay intact.
-Use `store: {:ets, compact: false}` to select the indexed layout from the start.
+With `compact: true`, ETS and Mnesia store a short transcript in the same row
+as its latest observation. The limit is eight events and 8,192 bytes of event
+bodies plus IDs. Crossing either limit moves all observations to indexed
+rows in the same transaction. The layout preserves the original bytes,
+sequence, identities and replay checks.
 
-Mnesia keeps the indexed layout by default. Upgrade **every reader** of the
-table before enabling `store: {:mnesia, storage: :disc_copies, compact: true}`.
-Existing indexed transcripts stay indexed. The new reader accepts both
-formats. Turning the option off leaves previously compact records readable by
-the new version. Older releases cannot read those records. Keep all readers
-upgraded until every compact history has been retired or converted.
+| Backend | Default layout | Effect of `compact: true` |
+| --- | --- | --- |
+| ETS | Compact | Enables short transcripts and OTP row compression. `compact: false` creates an uncompressed table with separate event and identity rows. |
+| Mnesia | Indexed | Enables short transcripts. Creating a table with this setting also enables OTP row compression in RAM for every domain sharing the table. Reopening an existing table preserves its RAM layout. |
+| SQLite | Indexed | Uses its own indexed layout. Configure older history with `hot_requests`. |
 
-New SQLite stores use the primary key directly for requests, events and
-reviews. Opening an existing file preserves those tables and initializes a
-transactional count of retired keys from its existing tombstones.
+Row compression trades CPU on reads and writes for potentially lower RAM
+usage. Savings depend on the data. A large binary can dominate the size of
+a row even when the table uses compression. During an ETS transaction the
+undo log holds the original value of each changed key once. Repeated writes
+to the same key can release intermediate values before the transaction ends.
 
 ## Keep recent results ready to read
 
 The window counts completed or otherwise terminal interactions in each
 gateway. Open and uncertain requests always stay available to the worker.
 Compression leaves logical event counts, original bytes and replay checks
-intact. The signed observations are available until normal retention retires
+intact. The original observation bodies are available until retention retires
 the transcript. A compressed request still consumes a live request slot.
 
 ```elixir
@@ -72,10 +73,12 @@ store = {:mnesia, storage: :disc_copies, compact: true, hot_requests: 1_000}
 store = {:sqlite, database: "/var/lib/myapp/gip.sqlite3", hot_requests: 1_000}
 ```
 
-ETS uses 1,000 by default when compact storage is on. The other backends
-default to `:infinity`. A finite window keeps an order index, so a small
-journal can use more space until enough results have moved to the archive.
-Set `hot_requests: :infinity` to stop new compression.
+The default window is 1,000 for compact ETS. Indexed ETS, Mnesia and SQLite
+default to `:infinity`. Set a positive integer to keep that many recent
+terminal interactions out of the archive. A finite window adds an order
+index, so a small journal can cost more until enough results have moved to
+the archive. Set `hot_requests: :infinity` to stop archiving future results.
+The independent row compression setting stays in effect.
 
 * ETS and Mnesia move the request body and its observations into a single
   compressed record. The latest status, sequence and observation time remain
@@ -85,16 +88,21 @@ Set `hot_requests: :infinity` to stop new compression.
   two. A later correction restores them inside the same transaction before
   checking uniqueness.
 
-The stores skip histories above 32 events, packed inputs over 256 KiB and
-values that do not compress. Rotation is incremental. Enabling the option
-does not scan or rewrite existing history. For persistent journals, first
-upgrade all readers and writers, including maintenance tools. Older clients
-cannot read archived events. Disabling new compression keeps existing
-archives accessible to the upgraded readers.
+A completion rotates at most two older entries. Lowering the window drains
+the tracked backlog gradually as more work completes. Pruning and corrections
+remove entries from the queue. Enabling a window starts tracking new
+completions and leaves older untracked results in place.
+
+The stores skip histories above 32 events, inputs over 256 KiB and values
+that do not compress. The input bound includes encoding overhead. In SQLite
+it applies to the earlier observations being packed, so a large final event
+can remain directly readable alongside a small archived prefix. An archived
+read can require decompressing the whole packet for one event. Recent
+results and histories skipped by compression keep their normal layout.
 
 Use the same calls to inspect either format. For an incoming request on
-the receiving gateway, this example returns a short summary and the original
-signed second event.
+the receiving gateway, this example returns a short summary and asks the
+gateway to sign the original second event under current disclosure policy.
 
 ```elixir
 {:ok, event} = ExGIP.status(gateway, :inbound, peer, request_id)
@@ -106,6 +114,31 @@ Map.take(stats, [:requests, :events, :archived_requests, :archive_bytes, :tombst
 
 `archive_bytes` includes the packed payloads only. Backing indexes, active
 data, allocator overhead and replay keys also occupy space.
+
+## Upgrade a persistent journal
+
+1. Preserve a consistent backup. Upgrade all readers and writers, including
+   maintenance tools, before enabling a finite archive window or compact
+   Mnesia transcripts.
+2. Keep the same domain and file or table. On the first open of an older
+   SQLite journal, ExGIP initializes missing counters from existing records
+   in a transaction. This can take time on a large file. Existing transcripts
+   stay in place. The original journal format also needs a one-time backfill
+   of pending and retention indexes. Terminal records from that format start
+   their retention window at migration.
+3. Check `ExGIP.store_stats/1`, read a known retained event and verify the
+   pending and uncertain queues. Then enable the desired window. SQLite
+   updates event and archive counts on writes, corrections and retirement.
+   Reading the counters no longer scans the archive.
+4. To pause new archiving, set `hot_requests: :infinity`. Existing packed
+   records remain readable in the upgraded version. Turning off `compact`
+   likewise leaves existing short transcripts readable. Older releases
+   cannot decode these layouts. Keep upgraded readers while such records
+   remain in the journal.
+
+New SQLite files use incremental vacuum to reclaim free pages in bounded
+passes. Older files may reuse free pages without shrinking. A drop in
+`archive_bytes` therefore need not produce a matching drop in file size.
 
 ## Retention and quotas
 
@@ -127,17 +160,35 @@ stats = ExGIP.store_stats(gateway)
 {:ok, count} = ExGIP.prune(gateway, before: DateTime.add(DateTime.utc_now(), -86_400), limit: 500)
 ```
 
-The defaults shown above retire terminal transcripts after one day. The gateway checks for eligible rows every minute and processes up to 250 interactions per pass. A full pass schedules another short pass so the gateway can drain a backlog without holding one long transaction. Use `retention: false` for manual scheduling. A prune pass retires terminal interactions whose last observation is at or before the cutoff. It also deletes expired reviews in a separate bounded batch. Use a cutoff suitable for clients that might still need to recover outcomes.
+The defaults shown above retire terminal transcripts after one day. The
+gateway checks for eligible rows every minute and processes up to 250
+interactions per pass. A full pass schedules another short pass so the
+gateway can drain a backlog without holding one long transaction. Use
+`retention: false` for manual scheduling. A prune pass retires terminal
+interactions whose last observation is at or before the cutoff. It also
+deletes expired reviews in a separate bounded batch. Use a cutoff suitable
+for clients that might still need to recover outcomes.
 
-An open or uncertain interaction can still carry a responsibility. It stays available for local work and reconciliation. Use `ExGIP.Worker` or your own inbox scheduler to advance or expire incoming requests. The store retains application resources and current relationships independently of the interaction journal.
+Open and uncertain interactions stay available for work and reconciliation.
+By default, the optional `ExGIP.Worker` scans one page of up to 32 pending
+requests, advances each at most once and waits 1,000 ms between passes.
+Tune `batch_size` and `interval` for the expected load. A separate application
+worker handles [uncertain requests](interaction-lifecycle.md#recover-a-released-effect-on-the-receiver).
+The store retains application resources and current relationships
+independently of the journal.
 
-Retiring a transcript deletes original body and observation bytes. One compact tombstone reserves its identity permanently within the domain journal. A retransmission reports `:retired_request`. The same key stays reserved even if a signer changes its payload, deadline or relationship. This makes bounded cleanup compatible with replay protection. If a durable store reaches its request-key budget, it reports `:journal_full` for fresh requests. Size the budget for the lifetime of the journal, raise it deliberately, or opt out of the key limit with `max_requests: :infinity` for a durable store with independent capacity planning.
+Retiring a transcript deletes the original body and observation bytes. One
+compact tombstone reserves its identity permanently within the domain journal.
+A retransmission reports `:retired_request`. The same key stays reserved even
+if a signer changes its payload, deadline or relationship. Raise the key
+limit before saturation or set `max_requests: :infinity` when you manage
+durable storage capacity independently.
 
 ### Size the two request limits independently
 
 * `max_requests` counts all identities ever retained, including retired keys.
   At 10,000 fresh requests per day, 100,000 slots cover ten days. Plan a
-  larger lifetime budget before reaching that ceiling.
+  higher lifetime limit before reaching that ceiling.
 * `max_live_requests` counts requests that still have a body. This includes
   open and uncertain interactions and terminal results awaiting cleanup.
   Each retired transcript frees one live slot. Size this limit for the
@@ -156,9 +207,34 @@ Either request limit blocks new identities with `:journal_full`. Existing
 interactions can still advance or reconcile. Investigate stalled work before
 shortening retention. A client cannot recover a receipt after its removal.
 
-The review limit also covers pre-authorized requests that never arrive. Updates to an existing review reuse its slot. Expired reviews free slots during cleanup.
+Each capacity entry includes `used`, `remaining`, `limit` and `status`.
+An unlimited entry reports `remaining: :infinity` and `status: :ok`.
+`tombstones` is a separate count. Send warnings to the application's
+monitoring system. For example, when usage reaches 80%, check physical
+storage, raise the affected limit if appropriate and restart the gateway
+with its existing durable journal. Recheck capacity before accepting more
+traffic. Deleting tombstones to free keys would lose replay protection.
 
-The event limit reserves a terminal slot for a receiver whose decision keeps changing. An oversized completed output is recorded as a failure and leaves resource changes unstaged. The caller can set a smaller import limit, in which case it keeps its last verified observation when the limit is reached. The application owns the size of its current resource state, relationship catalog and local administrative data.
+### Other limits
+
+* `max_reviews` also covers pre-authorized requests that never arrive.
+  Updates reuse the existing slot. A new review at the limit returns
+  `:review_limit`. Cleanup removes expired reviews.
+* `max_events` defaults to 256 and accepts values of at least three. A
+  receiver reserves a terminal slot. An external release needs two slots
+  after admission, one for uncertainty and one for the final outcome.
+  The shortest external history therefore needs four events. With only
+  one slot left, release returns `:history_limit` and an ordinary advance
+  of that external request records `declined` with reason `history_limit`.
+  Allow headroom for review changes. A caller with a lower import limit
+  keeps its last verified observation when that limit is reached.
+* `max_document_bytes` defaults to 1 MiB and accepts values of at least
+  1,024. The gateway also bounds packed responses before decoding. A local
+  completed event that is too large becomes a failure without staging a
+  resource change. An oversized external confirmation returns
+  `:document_too_large` and leaves the attempt uncertain. The application
+  manages the size of its current resources, relationships and local
+  administrative data.
 
 `ExGIP.store_stats/1` reports request keys including tombstones, the tombstone count, logical events, reviews and backend-specific byte estimates. See [measurements and profiling](storage-performance.md) for how to compare estimates with process and machine memory.
 

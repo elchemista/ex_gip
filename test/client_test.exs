@@ -96,6 +96,136 @@ defmodule ExGIP.ClientTest do
     assert %{requests: %{used: 1, remaining: 99_999}, tombstones: 0} = ExGIP.capacity(c.beta)
   end
 
+  test "a mismatched receipt lookup never discloses or syncs the saved proposal", c do
+    request = proposal("different-body")
+    assert {:ok, handle} = Client.submit(c.client, request)
+
+    client =
+      Client.new(
+        c.alpha,
+        {Scripted,
+         fn bytes ->
+           send(self(), :contacted)
+           ExGIP.dispatch(c.beta, bytes)
+         end}
+      )
+
+    assert {:error, :receipt_mismatch} =
+             Client.delivery_receipt(client, %{request | purpose: "changed"})
+
+    refute_received :contacted
+    assert {:ok, nil} = Client.status(client, handle)
+  end
+
+  test "unserializable proposals return an error before delivery or receipt lookup", c do
+    request = proposal("invalid-input")
+    invalid = %{request | input: %{"unit_ref" => self()}}
+    assert {:error, :invalid_submission} = Client.submit(c.client, invalid)
+    assert {:error, :invalid_submission} = Client.delivery_receipt(c.client, invalid)
+    assert {:error, :invalid_submission} = Client.delivery_receipt(c.client, %{request | id: nil})
+    assert %{requests: %{used: 0}} = ExGIP.capacity(c.alpha)
+  end
+
+  test "transport acknowledgement without a signed event cannot prove delivery", c do
+    request = proposal("ack-only")
+    accepting = Client.new(c.alpha, {Scripted, fn _ -> {:ok, :accepted} end})
+    assert {:ok, handle} = Client.submit(accepting, request)
+    assert {:error, :unexpected_transport_response} = Client.delivery_receipt(accepting, request)
+    assert {:error, :delivery_unconfirmed} = Client.delivery_receipt(c.client, request)
+    assert {:ok, nil} = Client.status(c.client, handle)
+  end
+
+  test "receipt lookup rejects an invalid signature and a signed event for other bytes", c do
+    request = proposal("signed-receipt")
+    assert {:ok, handle} = Client.submit(c.client, request)
+    assert {:ok, packet} = ExGIP.send_event(c.beta, @alpha, handle.id, 1)
+
+    mismatched =
+      packet.body
+      |> JSON.decode!()
+      |> Map.put("request_digest", Wire.digest("different"))
+      |> JSON.encode!()
+      |> Wire.sign(elem(c.keys[@beta], 1))
+
+    for {response, reason} <- [
+          {%{packet | signature: <<0::512>>}, :unauthenticated_or_misaddressed},
+          {mismatched, :wrong_digest}
+        ] do
+      client = Client.new(c.alpha, {Scripted, fn _ -> {:ok, Wire.pack(response)} end})
+      assert {:error, ^reason} = Client.delivery_receipt(client, request)
+      assert {:ok, nil} = Client.status(client, handle)
+    end
+  end
+
+  test "a concurrently verified receipt survives an interrupted first event fetch", c do
+    request = proposal("concurrent-receipt")
+    assert {:ok, handle} = Client.submit(c.client, request)
+
+    client =
+      Client.new(
+        c.alpha,
+        {Scripted,
+         fn bytes ->
+           {:ok, query} = Wire.unpack(bytes)
+           send(self(), {:fetched, JSON.decode!(query.body)["sequence"]})
+           {:ok, _} = Client.sync(c.client, handle, limit: 1)
+           {:error, :interrupted}
+         end}
+      )
+
+    assert {:ok, %{"sequence" => 1, "status" => "received"}} =
+             Client.delivery_receipt(client, request)
+
+    assert_received {:fetched, 1}
+    refute_received {:fetched, _}
+  end
+
+  test "sync never reports an older replay over a verified terminal observation", c do
+    request = proposal("concurrent-sync")
+    assert :ok = review(c.beta, request)
+    assert {:ok, handle} = Client.submit(c.client, request)
+    assert {:ok, _} = ExGIP.advance(c.beta, @alpha, handle.id)
+    assert {:ok, terminal} = ExGIP.advance(c.beta, @alpha, handle.id)
+
+    client =
+      Client.new(
+        c.alpha,
+        {Scripted,
+         fn bytes ->
+           {:ok, ^terminal} = Client.sync(c.client, handle)
+           ExGIP.dispatch(c.beta, bytes)
+         end}
+      )
+
+    assert {:ok, ^terminal} = Client.sync(client, handle, limit: 1)
+    assert {:ok, ^terminal} = Client.status(client, handle)
+  end
+
+  test "the caller checks the packed response limit before accepting an event", c do
+    stop_supervised!(@alpha)
+
+    options =
+      Example.options(@alpha, c.keys, c.tmp_dir)
+      |> Keyword.put(:journal, max_document_bytes: 1024)
+
+    alpha = start_supervised!({ExGIP, options}, id: @alpha)
+    request = proposal("oversized-framing")
+    assert {:ok, handle} = Client.submit(local(alpha, c.beta), request)
+
+    client =
+      Client.new(
+        alpha,
+        {Scripted,
+         fn bytes ->
+           {:ok, signed} = ExGIP.dispatch(c.beta, bytes)
+           {:ok, signed <> String.duplicate(" ", 2048)}
+         end}
+      )
+
+    assert {:error, :document_too_large} = Client.delivery_receipt(client, request)
+    assert {:ok, nil} = Client.status(client, handle)
+  end
+
   test "last history slot closes an external request without handing it off", c do
     stop_supervised!(@beta)
 
@@ -156,6 +286,11 @@ defmodule ExGIP.ClientTest do
     assert {:error, :invalid_transition} = ExGIP.release_external(beta, @alpha, h.id)
     assert {:ok, %{"status" => "uncertain", "sequence" => 3}} = ExGIP.advance(beta, @alpha, h.id)
 
+    client = local(c.alpha, beta)
+    assert {:ok, %{"status" => "uncertain", "sequence" => 3} = pending} = Client.sync(client, h)
+    assert {:ok, ^pending} = Client.sync(client, h)
+    assert {:ok, %{"status" => "uncertain"}} = Client.delivery_receipt(client, request)
+
     assert {:error, :receipt_mismatch} =
              ExGIP.reconcile_external(beta, @alpha, h.id, "different", :failed)
 
@@ -175,8 +310,9 @@ defmodule ExGIP.ClientTest do
     assert {:error, :invalid_transition} =
              ExGIP.reconcile_external(beta, @alpha, h.id, digest, :failed)
 
-    assert {:ok, %{"status" => "completed", "sequence" => 4}} =
-             Client.sync(local(c.alpha, beta), h)
+    assert {:ok, %{"status" => "completed", "sequence" => 4}} = Client.sync(client, h)
+    assert {:ok, receipt} = Client.delivery_receipt(client, request)
+    refute Map.has_key?(receipt, "output")
   end
 
   test "lazily synchronizes signed events and stops at terminal state", c do
@@ -250,6 +386,33 @@ defmodule ExGIP.ClientTest do
 
     assert {:ok, ^handle} = Client.retry(recovered, handle)
     assert {:ok, %{"sequence" => 1}} = Client.sync(c.client, handle)
+  end
+
+  test "raised and thrown carrier errors preserve a recoverable handle after acceptance", c do
+    for mode <- [:raise, :throw] do
+      request = proposal("carrier-#{mode}")
+
+      client =
+        Client.new(
+          c.alpha,
+          {Scripted,
+           fn bytes ->
+             {:ok, _} = ExGIP.dispatch(c.beta, bytes)
+
+             if mode == :raise,
+               do: raise("private carrier details"),
+               else: throw(:private_details)
+           end}
+        )
+
+      assert {:error, {:delivery_failed, handle, :transport_failure}} =
+               Client.submit(client, request)
+
+      assert {:error, :transport_failure} = Client.sync(client, handle)
+      assert {:ok, nil} = Client.status(client, handle)
+      assert {:ok, %{"sequence" => 1}} = Client.delivery_receipt(c.client, request)
+      assert {:ok, %{"status" => "received"}} = Client.status(client, handle)
+    end
   end
 
   test "malformed carrier replies are delivery errors with a recoverable handle", c do

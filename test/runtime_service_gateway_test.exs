@@ -39,6 +39,8 @@ defmodule ExGIP.RuntimeServiceGatewayTest do
     @impl true
     def review(_proposal, _context), do: %{"permit" => true}
 
+    defp file(_request, _resources, :external), do: :external
+
     defp file(request, resources, _context) do
       count = Map.get(resources, "count", 0) + 1
       {:ok, %{"reference" => request["capability"], "count" => count}, %{"count" => count}}
@@ -166,6 +168,38 @@ defmodule ExGIP.RuntimeServiceGatewayTest do
               "output" => %{"reference" => "reports.file@2.0", "count" => 2}
             }} =
              submit(ctx, "2.0", %{"priority" => 1}, "new")
+  end
+
+  test "a disabled capability still accepts confirmation of an already released attempt", ctx do
+    start_node(ctx, Reports, context: :external, external_worker: self())
+    id = "released-before-revocation"
+    {bytes, packet} = signed(ctx, @reference, id)
+    assert {:ok, %{"status" => "received"}} = ExGIP.ingest(ctx.gateway, packet)
+    assert :ok = ExGIP.put_review(ctx.gateway, bytes, @approval)
+    assert {:ok, %{"status" => "admitted"}} = ExGIP.advance(ctx.gateway, @peer, id)
+    assert {:ok, %{effect_id: digest}} = ExGIP.release_external(ctx.gateway, @peer, id)
+
+    pending = "not-released"
+    {pending_bytes, pending_packet} = signed(ctx, @reference, pending)
+    assert {:ok, %{"status" => "received"}} = ExGIP.ingest(ctx.gateway, pending_packet)
+    assert :ok = ExGIP.put_review(ctx.gateway, pending_bytes, @approval)
+    assert {:ok, %{"status" => "admitted"}} = ExGIP.advance(ctx.gateway, @peer, pending)
+
+    draft = draft!(ctx, 1)
+    assert :ok = Registry.disable_capability(ctx.registry, draft, @reference, :admin)
+    assert {:ok, %Revision{number: 2}} = publish(ctx, draft, 1)
+    assert {:error, :not_admitted} = ExGIP.release_external(ctx.gateway, @peer, pending)
+
+    assert {:ok, %{"status" => "declined", "reason" => "capability_revoked"}} =
+             ExGIP.advance(ctx.gateway, @peer, pending)
+
+    assert {:error, :invalid_transition} = ExGIP.release_external(ctx.gateway, @peer, id)
+    result = {:ok, %{"reference" => @reference, "count" => 1}}
+
+    assert {:ok, %{"status" => "completed", "sequence" => 4}} =
+             ExGIP.reconcile_external(ctx.gateway, @peer, id, digest, result)
+
+    assert [] == ExGIP.uncertain(ctx.gateway)
   end
 
   test "revocation blocks an already admitted effect and retains its outcome", ctx do

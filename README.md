@@ -6,6 +6,8 @@ ExGIP is an Elixir implementation of the Governed Interoperability Protocol.
 One service can request a capability from another. Each service controls its
 own data, approvals and local effects.
 
+[Release notes for ExGIP 0.1.1](CHANGELOG.md) · [Storage and upgrades](guides/storage.md)
+
 The Governed Service Interface profile adds a Service Card and lets an
 `ExGIP.Service` declare REST, OpenAPI, MCP and native GIP interfaces from
 the same capability catalog. [Governed Service Interface guide](guides/governed-service-interface.md)
@@ -172,47 +174,51 @@ with its original version. [Guida ai servizi dinamici](guides/servizi-dinamici.m
 For deployment options and runnable gRPC, MCP and Spectre examples, see the
 [documentation index](guides/overview.md).
 
-## Lost acknowledgements and external effects
+## Recover a lost acknowledgement
 
-`ExGIP.Client.delivery_receipt(client, request)` checks the original body
-digest, identity pair and reference against a verified contiguous event.
-It uses local evidence first and may request event 1. It never submits the
-proposal. Even a declined request can have a valid delivery receipt.
-Read `Client.sync/2` separately to find out what the service did.
+Keep the original request ID and handle. A carrier can time out after the
+recipient has already accepted the proposal. Choose the next call according
+to what you need to establish.
 
-A pure handler may return `:external` for a remote capability with declared
-effects. Use durable storage such as SQLite and configure the gateway with
-`external_worker: worker_pid`. The worker is a trusted application process.
-Start the gateway with its replacement PID when replacing a worker.
+| Question | Call |
+| --- | --- |
+| What has this gateway already verified? | `ExGIP.status(gateway, handle)` |
+| Did the recipient receive these exact bytes? | `ExGIP.Client.delivery_receipt(client, request)` with the original `ExGIP.Request` |
+| What happened to the operation? | `ExGIP.sync(gateway, handle)` for a named route, or `ExGIP.Client.sync(client, handle)` |
+| How can I send the same proposal again? | `ExGIP.retry(gateway, handle)` or `ExGIP.Client.retry(client, handle)` |
 
-1. Advance normally to `admitted`. The worker calls
-   `ExGIP.release_external(gateway, peer, id)`. The gateway rechecks the
-   current review, relationship and handler. It needs room for two more
-   events. A successful release journals `uncertain` before returning
-   `{:ok, %{effect_id: digest, request: request}}` to the worker.
-2. Submit the immutable operation to an idempotent provider outside the
-   transaction, using the digest as the provider key. This is the single
-   handoff. If the reply is lost, the handoff will not be issued again.
-3. After a crash, page `ExGIP.uncertain(gateway, limit: 32)` and continue
-   with `after: last_handle`. Read the digest from the inbound status
-   with `ExGIP.status(gateway, :inbound, peer, id)`. Look up provider truth.
-   This also covers a crash between journal commit and provider contact.
-   Keep the attempt open if the provider cannot establish the result.
-4. Only after confirmation, call
-   `ExGIP.reconcile_external(gateway, peer, id, digest, {:ok, output})`
-   or report `:failed` for a **known failure**. A bad digest, invalid
-   output or timeout leaves uncertainty intact. The gateway validates
-   the schema and trusts the worker to authenticate provider evidence.
+A verified receipt proves intake even when the recipient declines. Read
+the completed event for business output. A retry sends the saved bytes
+under the caller's current disclosure policy.
+[Recovery and error handling](guides/interaction-lifecycle.md)
 
-The built-in stores index uncertain inbound work separately from
-`pending/2`. Custom stores can implement `uncertain/4`. Ephemeral storage
-cannot retain release history after a restart.
+## Hand an effect to an external provider
 
-## Capacity
+For a remote GIP capability with declared effects, a pure handler can return
+`:external`. Configure a durable journal and a trusted application process
+as `external_worker: worker_pid`. Only that PID can release or reconcile
+the operation.
 
-Poll `ExGIP.capacity(gateway)` for request keys and reviews. Each entry
-reports used, remaining, limit and status. Status changes to `:warning`
-at 80% and `:full` at the limit. The default is 100,000 of each per
-gateway. Pruning terminal bodies leaves permanent request tombstones,
-so it does not replenish key capacity. Increase `journal: [max_requests: n]`
-before saturation and preserve the original journal across restarts.
+1. After admission, the worker calls `ExGIP.release_external(gateway, peer, id)`.
+   ExGIP checks current policy and commits `uncertain` before returning
+   `{:ok, %{effect_id: digest, request: request}}`.
+2. The worker sends the operation outside the transaction, using the digest
+   as the provider's idempotency key. A lost reply calls for a provider lookup.
+3. After a restart, use `ExGIP.uncertain/2` to find outstanding lookups. Report
+   a confirmed result with `ExGIP.reconcile_external/5`. Repeating the same
+   confirmation returns the retained event. A conflicting result is rejected.
+
+An application supplies the provider integration, evidence checks and business
+rules. [Worker setup and reconciliation](guides/governance-adapters.md#external-effects)
+
+## Keep the last 1,000 terminal results ready to read
+
+Use a finite `hot_requests` window to compress eligible older history while
+preserving the signed bytes. For example, configure a SQLite gateway with
+`store: {:sqlite, database: "/var/lib/myapp/gip.sqlite3", hot_requests: 1_000}`.
+Open and uncertain interactions stay available for work.
+
+`ExGIP.store_stats/1` reports archived requests and packed bytes.
+`ExGIP.capacity/1` reports lifetime keys, live requests and reviews. Compression
+preserves all three counts. Retention frees live slots and keeps permanent
+replay keys. [Limits, storage costs and migration](guides/storage.md)

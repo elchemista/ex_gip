@@ -105,6 +105,141 @@ defmodule ExGIP.SQLiteStoreTest do
     :ok = SQLite.close(db)
   end
 
+  test "correcting or pruning a recent result leaves no holes in the hot window" do
+    {:ok, db} = SQLite.open([database: ":memory:", hot_requests: 2], @owner)
+    [old, recent, next, last] = for id <- ~w(old recent next last), do: [@peer, @owner, id]
+
+    SQLite.transaction(db, fn ->
+      finish(db, old, 20)
+      finish(db, recent, 10)
+      append(db, recent, 4, "failed", 11)
+      assert %{archived_requests: 0, events: 7} = SQLite.stats(db)
+
+      assert SQLite.prune(db, 11, 1) == 1
+      finish(db, next, 20)
+      assert %{archived_requests: 0, events: 6, tombstones: 1} = SQLite.stats(db)
+      finish(db, last, 20)
+      assert %{archived_requests: 1, events: 9, tombstones: 1} = SQLite.stats(db)
+      assert SQLite.event_id?(db, old, "event-2")
+      assert SQLite.request(db, recent) == :pruned
+    end)
+
+    :ok = SQLite.close(db)
+  end
+
+  test "reopening a previous archive with a smaller window drains the backlog incrementally", %{
+    tmp_dir: dir
+  } do
+    file = Path.join(dir, "resize.sqlite3")
+    {:ok, db} = SQLite.open([database: file, hot_requests: 4], @owner)
+    key = fn i -> [@peer, @owner, "item-#{i}"] end
+
+    SQLite.transaction(db, fn ->
+      for i <- 1..5, do: finish(db, key.(i), i)
+    end)
+
+    assert %{archived_requests: 1, events: 15, archive_bytes: bytes} = SQLite.stats(db)
+    :ok = DB.execute(db, "DROP TABLE IF EXISTS store_history_count")
+    :ok = SQLite.close(db)
+
+    {:ok, db} = SQLite.open([database: file, hot_requests: 1], @owner)
+    assert %{archived_requests: 1, events: 15, archive_bytes: ^bytes} = SQLite.stats(db)
+
+    assert {:error, :rollback} =
+             SQLite.transaction(db, fn ->
+               finish(db, key.(6), 6)
+               assert %{archived_requests: 3, events: 18} = SQLite.stats(db)
+               assert SQLite.prune(db, 6, 6) == 6
+               assert %{archived_requests: 0, events: 0, archive_bytes: 0} = SQLite.stats(db)
+               {:error, :rollback}
+             end)
+
+    assert %{archived_requests: 1, events: 15, archive_bytes: ^bytes} = SQLite.stats(db)
+
+    SQLite.transaction(db, fn ->
+      for i <- 6..8, do: finish(db, key.(i), i)
+      assert %{archived_requests: 7, events: 24} = SQLite.stats(db)
+
+      for i <- 1..8 do
+        assert SQLite.event_id?(db, key.(i), "event-1")
+        assert SQLite.event(db, key.(i), 2)
+      end
+
+      assert SQLite.prune(db, 8, 8) == 8
+
+      assert %{archived_requests: 0, events: 0, tombstones: 8, archive_bytes: 0} =
+               SQLite.stats(db)
+    end)
+
+    :ok = SQLite.close(db)
+  end
+
+  test "a large final event stays directly readable while the small prefix is packed" do
+    {:ok, db} = SQLite.open([database: ":memory:", hot_requests: 1], @owner)
+    key = [@peer, @owner, "large-final"]
+
+    final = %{
+      "id" => "event-3",
+      "sequence" => 3,
+      "status" => "completed",
+      "body" => String.duplicate("x", 300_000)
+    }
+
+    raw = JSON.encode!(final)
+
+    SQLite.transaction(db, fn ->
+      SQLite.remember(db, key, "{}")
+      append(db, key, 1, "received")
+      append(db, key, 2, "admitted")
+      SQLite.append(db, key, final, raw, 10)
+      finish(db, [@peer, @owner, "new"], 10)
+      assert %{archived_requests: 1, events: 6} = SQLite.stats(db)
+      assert SQLite.latest(db, key) == raw
+      assert SQLite.event_id?(db, key, "event-2")
+    end)
+
+    :ok = SQLite.close(db)
+  end
+
+  defp finish(db, key, time) do
+    SQLite.remember(db, key, "{}")
+    append(db, key, 1, "received")
+    append(db, key, 2, "admitted")
+    append(db, key, 3, "completed", time)
+  end
+
+  test "a damaged prefix or duplicate event ID cannot replace an archived transcript" do
+    {:ok, db} = SQLite.open([database: ":memory:", hot_requests: 1], @owner)
+    key = [@peer, @owner, "old"]
+
+    SQLite.transaction(db, fn ->
+      finish(db, key, 10)
+      finish(db, [@peer, @owner, "next"], 11)
+    end)
+
+    original = SQLite.event(db, key, 2)
+    assert %{archived_requests: 1, events: 6, archive_bytes: bytes} = SQLite.stats(db)
+
+    assert_raise ArgumentError, "inconsistent SQLite journal archive", fn ->
+      SQLite.transaction(db, fn ->
+        :ok = DB.execute(db, "UPDATE store_history SET event_count=1 WHERE packet IS NOT NULL")
+        append(db, key, 4, "failed", 12)
+      end)
+    end
+
+    assert_raise MatchError, fn ->
+      SQLite.transaction(db, fn ->
+        duplicate = %{"id" => "event-2", "sequence" => 4, "status" => "failed"}
+        SQLite.append(db, key, duplicate, JSON.encode!(duplicate), 12)
+      end)
+    end
+
+    assert %{archived_requests: 1, events: 6, archive_bytes: ^bytes} = SQLite.stats(db)
+    assert SQLite.event(db, key, 2) == original
+    assert SQLite.event(db, key, 4) == nil
+    :ok = SQLite.close(db)
+  end
+
   test "a short terminal result and an open request stay readable during rotation" do
     {:ok, db} = SQLite.open([database: ":memory:", hot_requests: 1], @owner)
 
@@ -317,7 +452,7 @@ defmodule ExGIP.SQLiteStoreTest do
 
   test "separate SQLite connections serialize request identity bindings", %{tmp_dir: dir} do
     path = Path.join(dir, "share.sqlite3")
-    options = [database: path]
+    options = [database: path, hot_requests: 1]
     {:ok, first} = SQLite.open(options, @owner)
     {:ok, second} = SQLite.open(options, @owner)
     key = [@peer, @owner, "one"]
@@ -340,6 +475,19 @@ defmodule ExGIP.SQLiteStoreTest do
 
     assert results == [ok: :added, ok: :duplicate]
     assert 1 = SQLite.transaction(first, fn -> SQLite.request_count(first) end)
+
+    SQLite.transaction(first, fn ->
+      append(first, key, 1, "received")
+      append(first, key, 2, "admitted")
+      append(first, key, 3, "completed", 42)
+    end)
+
+    SQLite.transaction(second, fn -> finish(second, [@peer, @owner, "two"], 43) end)
+    assert %{requests: 2, events: 6, archived_requests: 1} = SQLite.stats(first)
+    SQLite.transaction(first, fn -> append(first, key, 4, "uncertain", 44) end)
+    assert %{events: 7, archived_requests: 0, archive_bytes: 0} = SQLite.stats(second)
+    assert [%Handle{id: "one"}] = SQLite.uncertain(second, @owner, nil, 1)
+
     assert :ok = SQLite.close(first)
     assert :ok = SQLite.close(second)
   end

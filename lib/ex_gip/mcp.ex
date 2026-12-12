@@ -52,7 +52,7 @@ defmodule ExGIP.MCP do
     %__MODULE__{
       server_info: %{
         "name" => Keyword.get(opts, :name, "ex_gip"),
-        "version" => Keyword.get(opts, :version, "0.1.0")
+        "version" => Keyword.get(opts, :version, ExGIP.version())
       },
       tools: indexed,
       max_calls: max_calls,

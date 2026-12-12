@@ -55,9 +55,11 @@ end
 
 `alternative`, `declined`, `expired`, `completed` and `failed` are terminal.
 The caller can verify a later `completed` or `failed` after `uncertain`.
-The supplied Elixir handlers stage local transactional effects. Applications
-with external effects own their intent log, downstream idempotency and
-reconciliation. [Governance adapter contract](governance-adapters.md)
+A receiver can stage a local change in the gateway transaction or hand an
+external effect to a trusted worker. During an external handoff, the gateway
+records `uncertain` before the worker can contact a provider. The provider
+may still have no record of the operation. Keep the same handle and continue
+synchronizing. [Receiver responsibilities](governance-adapters.md#external-effects)
 
 ## Recover the original request
 
@@ -72,7 +74,8 @@ retains the journal.
 
 | Situation | What the application can do |
 | --- | --- |
-| `{:error, {:delivery_failed, handle, reason}}` | Delivery might already have reached the recipient. Save the handle and use `ExGIP.retry/2` or `ExGIP.sync/2`. |
+| `{:error, {:delivery_failed, handle, reason}}` | Save the handle. Check for verified events with `ExGIP.sync/2`. If delivery still needs a retry, use `ExGIP.retry/2` with that handle. |
+| `{:error, :transport_failure}` during sync | A carrier raised or threw. Read `ExGIP.status/2` to see the last verified event, then retry synchronization. |
 | `{:error, {:submission_unconfirmed, id}}` | The gateway call timed out during preparation. Try `resume/3`. If needed, submit the same route and input with that ID. |
 | `{:ok, nil}` or a waiting observation | Synchronize again when your application expects an update. An unavailable next event leaves the last projection in place. |
 | `:id_conflict` | The request key already belongs to different content. Use a fresh ID for a changed proposal. |
@@ -99,7 +102,64 @@ client = ExGIP.Client.new(caller_gateway, {ExGIP.Transport.Local, receiver_gatew
 {:ok, observation} = ExGIP.Client.sync(client, handle)
 ```
 
+If a custom carrier raises or throws during submission or retry, the client
+returns `{:error, {:delivery_failed, handle, :transport_failure}}`. A carrier
+exit is reported as `{:transport_exit, reason}` inside the delivery error.
+An unencodable request struct returns `{:error, :invalid_submission}` before
+the client contacts the carrier.
+
 Applications implementing a listener use `ExGIP.dispatch/2` for received
 requests and event retrievals. `ExGIP.ingest/2` accepts a packet into a local
 gateway and returns a local observation. Use the [custom transport guide](custom-transports.md)
 for the carrier's response contract.
+
+## Verify intake after a lost reply
+
+For an explicit client, retain the original `ExGIP.Request` alongside the
+handle. A carrier acknowledgement alone cannot prove which bytes the
+recipient journaled. Ask for a verified receipt when that distinction matters.
+
+```elixir
+case ExGIP.Client.delivery_receipt(client, request) do
+  {:ok, receipt} -> record_intake(receipt["request_digest"], receipt["sequence"])
+  {:error, :delivery_unconfirmed} -> schedule_receipt_lookup(handle)
+  {:error, reason} -> handle_receipt_error(handle, reason)
+end
+```
+
+The client checks the encoded request against its own journal before any
+network lookup. A different body for the same key returns `:receipt_mismatch`.
+An unknown key returns `:unknown_request` and a pruned key returns
+`:retired_request`. The client reuses a verified observation if available.
+Otherwise it requests only event 1. This lookup never submits, retries or
+advances a proposal.
+
+A receipt contains the event ID, sender, recipient, request reference,
+sequence, status and request digest. It omits business output. A verified
+`declined` or `uncertain` event also proves intake. Use `ExGIP.Client.sync/2`
+for progress and read the output only on `completed`.
+
+If the first event is unavailable and no local receipt exists, the lookup
+returns `:delivery_unconfirmed`. A malformed reply, invalid signature or
+transport error can return a different error. A concurrent sync may already
+have verified intake while the lookup was in flight. The client checks local
+status again after a failed fetch. A successful bounded sync can likewise
+return a newer observation already verified by another process.
+
+## Recover a released effect on the receiver
+
+The built-in inbox worker advances pending requests. A separate application
+worker owns external release and provider lookups. Use
+`ExGIP.uncertain(gateway, limit: 32)` to read the first page of unresolved
+inbound handles. Continue with `after: last_handle`. Both `pending/2` and
+`uncertain/2` accept page sizes from 1 to 1,000 and default to 32. Invalid
+limits and cursors raise `ArgumentError` before the gateway receives the call.
+A custom store without the uncertainty index returns
+`{:error, :unsupported_store}` from `uncertain/2`.
+
+For each handle, read `ExGIP.status(gateway, :inbound, handle.peer, handle.id)`.
+When the status is still `uncertain`, use the event's `"request_digest"` to
+look up the provider result. Never dispatch the effect again from this page.
+A process can crash after the journal commit and before contacting the
+provider. Leave an inconclusive lookup open. Once verified, the configured
+worker can [reconcile the original handoff](governance-adapters.md#external-effects).

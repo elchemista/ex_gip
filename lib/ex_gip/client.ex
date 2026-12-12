@@ -25,15 +25,24 @@ defmodule ExGIP.Client do
   @doc """
   Persists and transmits a proposal. A delivery error returns
   `{:error, {:delivery_failed, handle, reason}}` so the same proposal can be retried.
+  An exception or throw inside a carrier is reported as `:transport_failure`.
   """
   @spec submit(t(), Request.t() | binary()) :: result()
-  def submit(client, %Request{} = request), do: submit(client, Request.encode(request))
+  def submit(client, %Request{} = request) do
+    with {:ok, raw} <- encode(request), do: submit(client, raw)
+  end
 
   def submit(client, raw) when is_binary(raw) do
     with {:ok, packet} <- ExGIP.send_request(client.gateway, raw),
          {:ok, doc} <- Wire.decode(packet.body) do
       deliver(client, %Handle{peer: doc["to"], id: doc["id"]}, packet)
     end
+  end
+
+  defp encode(request) do
+    {:ok, Request.encode(request)}
+  rescue
+    _encoding_failure -> {:error, :invalid_submission}
   end
 
   @doc "Resends the journaled bytes under current caller disclosure policy."
@@ -50,27 +59,45 @@ defmodule ExGIP.Client do
   fetches the first event only. It never submits, retries or advances a request.
   """
   @spec delivery_receipt(t(), Request.t()) :: {:ok, observation()} | {:error, term()}
-  def delivery_receipt(client, %Request{} = request) do
+  def delivery_receipt(client, %Request{} = request)
+      when is_binary(request.to) and is_binary(request.id) do
     handle = %Handle{peer: request.to, id: request.id}
 
-    with {:ok, event} <- first_known(client, handle) do
-      verify_receipt(event, request)
+    with {:ok, raw} <- encode(request),
+         digest = Wire.digest(raw),
+         {:ok, event} <- first_known(client, handle, digest) do
+      verify_receipt(event, request, digest)
     end
   end
 
-  defp first_known(client, handle) do
-    case status(client, handle) do
-      {:ok, nil} -> sync(client, handle, limit: 1)
+  def delivery_receipt(_, %Request{}), do: {:error, :invalid_submission}
+
+  defp first_known(client, handle, digest) do
+    # Check the saved bytes before disclosing a request digest to the peer.
+    case ExGIP.receipt_status(client.gateway, handle.peer, handle.id, digest) do
+      {:ok, nil} -> fetch_receipt(client, handle)
       result -> result
     end
   end
 
-  defp verify_receipt(nil, _), do: {:error, :delivery_unconfirmed}
+  defp fetch_receipt(client, handle) do
+    case fetch(client, handle, 1) do
+      {:ok, _} = result ->
+        result
 
-  defp verify_receipt(event, request) do
+      {:error, reason} = error ->
+        # Another synchronizer may have verified intake while the query was in flight.
+        case status(client, handle) do
+          {:ok, nil} when reason == :unknown_event -> {:error, :delivery_unconfirmed}
+          {:ok, nil} -> error
+          result -> result
+        end
+    end
+  end
+
+  defp verify_receipt(event, request, digest) do
     if event["from"] == request.to and event["to"] == request.from and
-         event["relates_to"] == request.id and
-         event["request_digest"] == Wire.digest(Request.encode(request)) do
+         event["relates_to"] == request.id and event["request_digest"] == digest do
       {:ok, Map.take(event, ~w(id from to relates_to sequence status request_digest))}
     else
       {:error, :receipt_mismatch}
@@ -106,6 +133,7 @@ defmodule ExGIP.Client do
   @doc """
   Updates the local projection from the carrier. Pulls up to `:limit` events
   per call, defaulting to 32. Call again to continue if more events are available.
+  A successful sync includes any newer observation already verified by another caller.
   """
   @spec sync(t(), Handle.t(), keyword()) :: progress()
   def sync(client, %Handle{} = handle, opts \\ []) do
@@ -119,8 +147,9 @@ defmodule ExGIP.Client do
     |> Stream.take(limit)
     |> Enum.reduce(nil, fn result, _previous -> result end)
     |> case do
-      nil -> status(client, handle)
-      result -> result
+      {:error, _} = error -> error
+      {:ok, %{"status" => state}} = event when state in @terminal -> event
+      _ -> status(client, handle)
     end
   end
 
@@ -138,13 +167,8 @@ defmodule ExGIP.Client do
 
   defp fetch(client, handle, sequence) do
     with {:ok, query} <- ExGIP.event_request(client.gateway, handle.peer, handle.id, sequence),
-         {:ok, packed} when is_binary(packed) <- exchange(client, query),
-         {:ok, packet} <- Wire.unpack(packed),
-         {:ok, doc} <- Wire.decode(packet.body),
-         true <-
-           doc["type"] == "outcome" and doc["from"] == handle.peer and
-             doc["relates_to"] == handle.id and doc["sequence"] == sequence do
-      ExGIP.ingest(client.gateway, packet)
+         {:ok, packed} when is_binary(packed) <- exchange(client, query) do
+      ExGIP.ingest_event(client.gateway, packed, handle.peer, handle.id, sequence)
     else
       {:error, _} = error -> error
       _ -> {:error, :unexpected_transport_response}
@@ -161,5 +185,9 @@ defmodule ExGIP.Client do
     end
   end
 
-  defp exchange(%{transport: adapter}, packet), do: Transport.exchange(adapter, Wire.pack(packet))
+  defp exchange(%{transport: adapter}, packet) do
+    Transport.exchange(adapter, Wire.pack(packet))
+  catch
+    kind, _reason when kind in [:error, :throw] -> {:error, :transport_failure}
+  end
 end

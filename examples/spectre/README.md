@@ -1,6 +1,6 @@
 # Spectre and GIP
 
-This optional Mix project integrates ExGIP with a real Spectre 0.5.0 AgentServer, Stack and managed GAM. The agent proposes an allocation through a scoped GIP tool. Spectre requests consent before handing the approved submission to ExGIP. The Alpha gateway checks its own disclosure policy. Beta journals the authenticated proposal and reaches its own execution decision.
+This optional Mix project integrates ExGIP with a Spectre 0.5.1 AgentServer, Stack and managed GAM using ExGAM 0.1.2. The agent proposes an allocation through a scoped GIP tool. Spectre requests consent before handing the approved submission to ExGIP. The Alpha gateway checks its own disclosure policy. Beta journals the authenticated proposal and reaches its own execution decision.
 
 ```sh
 cd examples/spectre
@@ -12,15 +12,17 @@ mix run demo.exs
 The example requires Elixir 1.19 or later. It loads the real
 [SpectreGIP](https://github.com/elchemista/spectre_gip/tree/db4f5aa69191efddae6e296779fa85307052c248)
 adapter at a fixed commit. The ExGIP dependency is always this checkout.
-Set `SPECTRE_GIP_PATH` to an absolute path for local bridge development.
-The main ExGIP project has no dependency on Spectre.
- The router uses deterministic commands and needs no model provider. The demo provisions two synthetic domains, seeds a verified review at Beta for its fixture, then displays the Spectre consent presentation and simulates a confirming operator. Tests exercise consent rejection, policy refusal, revocation after admission, lost acknowledgements, repeated requests, subject isolation, supervised Activities and delivery across real loopback HTTP and WebSocket connections.
+The example pins Spectre and ExGAM as well. To test a local checkout, set
+`SPECTRE_GIP_PATH`, `SPECTRE_PATH` or `SPECTRE_EX_GAM_PATH` to its absolute
+path. The main ExGIP project has no dependency on Spectre.
+
+The router uses deterministic commands and needs no model provider. The demo provisions two synthetic domains, seeds a verified review at Beta for its fixture, then displays the Spectre consent presentation and simulates a confirming operator. Tests exercise consent rejection, policy refusal, revocation after admission, lost acknowledgements, repeated requests, subject isolation, supervised Activities and delivery across real loopback HTTP and WebSocket connections.
 
 Run `mix format --check-formatted`, `mix credo --strict` and `mix dialyzer` from this project for the same quality checks as ExGIP.
 
 ## Install the tools
 
-The reusable package is defined in [lib/package.ex](lib/package.ex). The Stack fixes a capability contract and relationship. To adapt it, supply your own values and supervise the corresponding client.
+The reusable package is defined in [SpectreGIP.Package](https://github.com/elchemista/spectre_gip/blob/db4f5aa69191efddae6e296779fa85307052c248/lib/spectre_gip/package.ex). The Stack fixes a capability contract and relationship. To adapt it, supply your own values and supervise the corresponding client.
 
 ```elixir
 defmodule MyApp.Stack do
@@ -79,7 +81,7 @@ call_tool(
 )
 ```
 
-Handle the presentation with the authenticated consumer. Acknowledging that it was shown and deciding to confirm are separate steps. See [the demo session](lib/session.ex) for the actual Spectre calls. Use a fresh request reference when the proposal changes. Keep the same input and deadline when resuming an existing proposal. The adapter scopes the wire identifier to the caller, destination, capability, authenticated subject and local request reference.
+Handle the presentation with the authenticated consumer. Acknowledging that it was shown and deciding to confirm are separate steps. See [the demo session](lib/session.ex) for the actual Spectre calls. Use a fresh request reference when the proposal changes. Keep the same input and deadline when resuming an existing proposal. The adapter scopes the wire identifier to the caller, destination, capability, authenticated identity and local request reference. If the identity includes a tenant and organization, register the client under `{tenant, organization, subject}`. For a tenant alone, use `{tenant, subject}`. For an organization alone, use `{:organization, organization, subject}`. [Scope selection](https://github.com/elchemista/spectre_gip/blob/db4f5aa69191efddae6e296779fa85307052c248/lib/spectre_gip/scope.ex)
 
 A Spectre `:succeeded` outcome from this effect means ExGIP obtained transport acceptance for the proposal. Query the actual receiver state with `:observe`, which uses the caller's durable ledger and verifies the signed events.
 
@@ -87,6 +89,6 @@ A Spectre `:succeeded` outcome from this effect means ExGIP obtained transport a
 call_tool(ctx, {:gip, :observe}, %{request_ref: "allocation-57"}, on_result: :observed)
 ```
 
-On an ambiguous transport result, reconcile using the original reference. The adapter reports uncertainty to Spectre and an observation call can find a receipt if the recipient already accepted the proposal. The sample Activity receives only the observation tool, so it can continue a request without requesting an allocation. The host can schedule observations according to its own retry policy. See [the Activity](lib/observer.ex) and [the Agent and Stack](lib/demo.ex).
+On an ambiguous transport result, reconcile using the original reference. The adapter reports uncertainty to Spectre and an observation call can find a receipt if the recipient already accepted the proposal. The sample Activity receives only the observation tool, so it can continue a request without requesting an allocation. The host can schedule observations according to its own retry policy. See [the Activity](https://github.com/elchemista/spectre_gip/blob/db4f5aa69191efddae6e296779fa85307052c248/lib/spectre_gip/observer.ex) and [the Agent and Stack](lib/demo.ex).
 
-The sample pins one capability and trusts the host application to construct the input, choose its expiry and verify evidence. Receiver approval, retention and effect handling follow the ExGIP gateway contract. For the upstream runtime APIs, see the [Spectre Stack tool guide](https://hexdocs.pm/spectre/0.5.0/stack_tools.html).
+The sample pins one capability and trusts the host application to construct the input, choose its expiry and verify evidence. Receiver approval, retention and effect handling follow the ExGIP gateway contract. For the upstream runtime APIs, see the [Spectre Stack tool guide](https://github.com/elchemista/spectre/blob/e406947f8315375c10afbe637108bf2c8eee0300/docs/STACK_TOOLS.md).

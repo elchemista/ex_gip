@@ -2,7 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, feat/governed-recovery]
+  pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -24,7 +26,7 @@ jobs:
           otp-version: '29'
 
       - name: Fetch dependencies
-        run: mix deps.get
+        run: mix deps.get --check-locked
 
       - name: Check formatting and compile
         run: |
@@ -89,7 +91,7 @@ jobs:
         env:
           MIX_ENV: test
         run: |
-          mix deps.get
+          mix deps.get --check-locked
           mix test --warnings-as-errors
 
   integrations:
@@ -119,7 +121,7 @@ jobs:
 
       - name: Fetch dependencies, check style and types, test and run the demo
         run: |
-          mix deps.get
+          mix deps.get --check-locked
           mix format --check-formatted
           mix credo --strict
           mix dialyzer

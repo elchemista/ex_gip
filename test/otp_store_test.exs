@@ -16,6 +16,104 @@ defmodule ExGIP.OTPStoreTest do
   end
 
   for adapter <- [ETS, Mnesia] do
+    test "#{inspect(adapter)} uses OTP row compression only for newly created compact tables" do
+      adapter = unquote(adapter)
+      {:ok, compact} = adapter.open([table: :ex_gip_compact_rows, compact: true], @owner)
+      {:ok, plain} = adapter.open([table: :ex_gip_plain_rows, compact: false], @owner)
+
+      on_exit(fn ->
+        cleanup(adapter, compact)
+        cleanup(adapter, plain)
+      end)
+
+      assert :ets.info(compact.location, :compressed)
+      refute :ets.info(plain.location, :compressed)
+    end
+
+    test "#{inspect(adapter)} keeps a single uncertain entry until resolution" do
+      adapter = unquote(adapter)
+      {:ok, store} = adapter.open([table: :ex_gip_uncertain_updates], @owner)
+      on_exit(fn -> cleanup(adapter, store) end)
+      key = [@peer, @owner, "hold"]
+
+      adapter.transaction(store, fn ->
+        :ok = adapter.remember(store, key, "original")
+        add(adapter, store, key, 1, "admitted", 1)
+        add(adapter, store, key, 2, "uncertain", 2)
+        add(adapter, store, key, 3, "uncertain", 3)
+        assert [%Handle{id: "hold"}] = adapter.uncertain(store, @owner, nil, 2)
+        assert [] = adapter.pending(store, @owner, nil, 2)
+        assert 0 = adapter.prune(store, 10, 10)
+        add(adapter, store, key, 4, "completed", 4)
+        assert [] = adapter.uncertain(store, @owner, nil, 2)
+      end)
+    end
+
+    test "#{inspect(adapter)} detaches the domain namespace from a larger buffer" do
+      adapter = unquote(adapter)
+
+      packet =
+        "https://" <>
+          String.duplicate("a", 48) <>
+          "." <> String.duplicate("b", 48) <> ".example" <> String.duplicate(" ", 1_000_000)
+
+      owner = binary_part(packet, 0, byte_size(packet) - 1_000_000)
+      assert :binary.referenced_byte_size(owner) == byte_size(packet)
+      {:ok, store} = adapter.open([table: :ex_gip_detached_owner], owner)
+      on_exit(fn -> cleanup(adapter, store) end)
+      assert store.owner == owner
+      assert :binary.referenced_byte_size(store.owner) == byte_size(owner)
+    end
+
+    test "#{inspect(adapter)} rolls back batched pruning of compressed and indexed history" do
+      adapter = unquote(adapter)
+      opts = [table: :ex_gip_archive_prune, compact: false, hot_requests: 1]
+      {:ok, store} = adapter.open(opts, @owner)
+      on_exit(fn -> cleanup(adapter, store) end)
+      [old, recent, last] = keys = for id <- ~w(a b c), do: [@peer, @owner, id]
+      body = fn key -> String.duplicate("payload", 80) <> List.last(key) end
+      digest = fn key -> Wire.digest(body.(key)) end
+
+      adapter.transaction(store, fn ->
+        for key <- keys do
+          :ok = adapter.remember(store, key, body.(key))
+          add(adapter, store, key, 1, "admitted", 10)
+          add(adapter, store, key, 2, "completed", 15)
+        end
+
+        :ok = adapter.put_review(store, digest.(old), "retain until retired", 100)
+        :ok = adapter.put_review(store, digest.(recent), "expired", 5)
+        :ok = adapter.put_review(store, "orphan", "expired", 6)
+        assert %{events: 6, reviews: 3, archived_requests: 2} = adapter.stats(store)
+      end)
+
+      assert {:error, :rollback} =
+               adapter.transaction(store, fn ->
+                 assert 3 = adapter.prune(store, 15, 3)
+                 assert %{events: 0, reviews: 0, archived_requests: 0} = adapter.stats(store)
+                 assert 0 = adapter.live_request_count(store)
+                 {:error, :rollback}
+               end)
+
+      adapter.transaction(store, fn ->
+        assert %{events: 6, reviews: 3, archived_requests: 2} = adapter.stats(store)
+        assert adapter.request(store, old) == body.(old)
+        assert adapter.event_id?(store, last, "event-2")
+        assert 3 = adapter.live_request_count(store)
+        assert 2 = adapter.prune(store, 15, 2)
+
+        assert %{events: 2, reviews: 0, tombstones: 2, archived_requests: 0} =
+                 adapter.stats(store)
+
+        assert :pruned = adapter.request(store, old)
+        assert nil == adapter.review(store, digest.(old))
+        assert 1 = adapter.live_request_count(store)
+        assert 1 = adapter.prune(store, 15, 2)
+        assert 0 = adapter.live_request_count(store)
+        assert 3 = adapter.request_count(store)
+      end)
+    end
+
     test "#{inspect(adapter)} archives by completion order and restores bytes even after rollback" do
       adapter = unquote(adapter)
 
@@ -370,6 +468,48 @@ defmodule ExGIP.OTPStoreTest do
     assert :ets.info(store.location) == :undefined
   end
 
+  test "nested ETS writes preserve the outer rollback point and release intermediate bodies" do
+    {:ok, store} = ETS.open([], @owner)
+    key = [@peer, @owner, "nested"]
+    :ok = ETS.put_resources(store, "initial")
+
+    assert {:error, :rollback} =
+             ETS.transaction(store, fn ->
+               Enum.each(1..20, fn i ->
+                 :ok = ETS.put_resources(store, :binary.copy(<<i>>, 128_001))
+               end)
+
+               :erlang.garbage_collect(self())
+               {:binary, binaries} = Process.info(self(), :binary)
+               assert Enum.count(binaries, &match?({_, 128_001, _}, &1)) <= 1
+
+               current = ETS.resources(store)
+
+               assert {:error, :rollback} =
+                        ETS.transaction(store, fn ->
+                          :ok = ETS.put_resources(store, "discard")
+                          {:error, :rollback}
+                        end)
+
+               assert ETS.resources(store) == current
+
+               :ok =
+                 ETS.transaction(store, fn ->
+                   :ok = ETS.put_resources(store, "keep until outer rollback")
+                   :ok = ETS.remember(store, key, "new")
+                 end)
+
+               assert ETS.request(store, key) == "new"
+               {:error, :rollback}
+             end)
+
+    assert ETS.resources(store) == "initial"
+    assert ETS.request(store, key) == nil
+    assert ETS.request_count(store) == 0
+    assert :ok = ETS.transaction(store, fn -> ETS.put_resources(store, "fresh") end)
+    assert ETS.resources(store) == "fresh"
+  end
+
   test "Mnesia isolates namespaces and serializes operations by the domain key" do
     {:ok, a} = Mnesia.open([table: :ex_gip_test_isolation], @owner)
     {:ok, b} = Mnesia.open([table: :ex_gip_test_isolation], @third)
@@ -398,7 +538,8 @@ defmodule ExGIP.OTPStoreTest do
              List.duplicate({:ok, :ok}, 20)
 
     assert :ok = Mnesia.close(a)
-    {:ok, reopened} = Mnesia.open([table: :ex_gip_test_isolation], @owner)
+    {:ok, reopened} = Mnesia.open([table: :ex_gip_test_isolation, compact: true], @owner)
+    refute :ets.info(reopened.location, :compressed)
     assert Mnesia.transaction(reopened, fn -> Mnesia.request_count(reopened) end) == 20
     assert Mnesia.transaction(b, fn -> Mnesia.request(b, [@peer, @owner, "1"]) end) == nil
     assert Mnesia.transaction(b, fn -> Mnesia.pending(b, @third, nil, 10) end) == []
@@ -433,13 +574,13 @@ defmodule ExGIP.OTPStoreTest do
     prelude = """
     alias ExGIP.Store.Mnesia
     Application.put_env(:mnesia, :dir, #{inspect(String.to_charlist(dir))})
-    #{if File.exists?(Path.join(dir, "schema.DAT")), do: "", else: ":ok = :mnesia.create_schema([node()])"}
-    {:ok, store} = Mnesia.open([storage: :disc_copies], #{inspect(@owner)})
     key = #{inspect(key)}
     """
 
     write = """
-    store = %{store | compact: true, hot_requests: 1}
+    :ok = :mnesia.create_schema([node()])
+    {:ok, store} = Mnesia.open([storage: :disc_copies, compact: true, hot_requests: 1], #{inspect(@owner)})
+    true = :ets.info(store.location, :compressed)
     Mnesia.transaction(store, fn ->
       :ok = Mnesia.remember(store, key, "record")
       :ok = Mnesia.put_resources(store, "resource")
@@ -463,6 +604,8 @@ defmodule ExGIP.OTPStoreTest do
              )
 
     read = """
+    {:ok, store} = Mnesia.open([storage: :disc_copies], #{inspect(@owner)})
+    true = :ets.info(store.location, :compressed)
     Mnesia.transaction(store, fn ->
       :pruned = Mnesia.request(store, key)
       "resource" = Mnesia.resources(store)
@@ -483,11 +626,8 @@ defmodule ExGIP.OTPStoreTest do
     :stopped = :mnesia.stop()
     """
 
-    # Disk schema already exists on the second BEAM startup.
-    restart = String.replace(prelude, ":ok = :mnesia.create_schema([node()])", "")
-
     assert {_output, 0} =
-             System.cmd("elixir", ["-pa", app_ebin, "-e", restart <> read],
+             System.cmd("elixir", ["-pa", app_ebin, "-e", prelude <> read],
                env: [{"ERL_FLAGS", "+S 2:2"}]
              )
   end
@@ -499,11 +639,11 @@ defmodule ExGIP.OTPStoreTest do
     id
   end
 
-  defp stored_id(ETS, store, tag) do
-    [{{^tag, [@peer, @owner, id], field}, _value}] =
-      :ets.match_object(store.location, {{tag, [@peer, @owner, :_], :_}, :_})
+  defp stored_id(ETS, store, :request) do
+    [{{:request, [@peer, @owner, id], nil}, _value}] =
+      :ets.match_object(store.location, {{:request, [@peer, @owner, :_], nil}, :_})
 
-    if tag == :event_id, do: field, else: id
+    id
   end
 
   defp stored_id(Mnesia, store, tag) do

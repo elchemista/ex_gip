@@ -161,35 +161,44 @@ defmodule ExGIP.Store.SQLite do
 
   @history_key "sender=? AND recipient=? AND request_id=?"
 
-  defp archived_events(db, key) do
-    case one(db, "SELECT packet FROM store_history WHERE #{@history_key}", key) do
-      nil -> []
-      packed -> elem(Archive.unpack(packed), 1)
+  defp archived_events(db, key), do: history(db, key) || []
+
+  # A queued row has no packet yet. For a packed row, require the entire
+  # recorded prefix before allowing a correction to remove its archive.
+  defp history(db, key) do
+    case query(db, "SELECT event_count,packet FROM store_history WHERE #{@history_key}", key) do
+      [] ->
+        nil
+
+      [[0, nil]] ->
+        []
+
+      [[count, packet]] ->
+        case Archive.unpack(packet) do
+          {"", items} when length(items) == count -> items
+          _ -> raise ArgumentError, "inconsistent SQLite journal archive"
+        end
     end
   end
 
   # A correction must pass the same sequence and ID uniqueness checks as
   # an append to a plain transcript. Undo the fold inside this transaction.
   defp restore_prefix(db, key) do
-    case query(db, "SELECT packet FROM store_history WHERE #{@history_key}", key) do
-      [] ->
+    case history(db, key) do
+      nil ->
         :ok
 
-      [[packet]] ->
-        if packet, do: reinsert(db, key, packet)
+      events ->
+        Enum.with_index(events, 1)
+        |> Enum.each(fn {{raw, _}, sequence} -> insert_event(db, key, sequence, raw) end)
+
         write(db, "DELETE FROM store_history WHERE #{@history_key}", key)
     end
   end
 
-  defp reinsert(db, key, packet) do
-    Archive.unpack(packet)
-    |> elem(1)
-    |> Enum.with_index(1)
-    |> Enum.each(fn {{raw, _}, sequence} -> insert_event(db, key, sequence, raw) end)
-  end
-
-  # Queue order survives restarts and equal timestamps. Each completion
-  # processes at most one older row. The option belongs to this connection.
+  # Serial numbers order completions, but corrections and pruning leave holes.
+  # Count actual queue entries. The second eviction drains a smaller window
+  # gradually after reopening without scanning the queue or blocking startup.
   defp rotate(db, key) do
     case one(db, "SELECT keep FROM temp.history_policy") do
       nil ->
@@ -201,14 +210,13 @@ defmodule ExGIP.Store.SQLite do
 
         sql = """
         SELECT serial,sender,recipient,request_id FROM store_history
-        WHERE packet IS NULL AND serial <= last_insert_rowid() - ?
-        ORDER BY serial LIMIT 1
+        WHERE packet IS NULL ORDER BY serial
+        LIMIT (SELECT max(0,min(2,recent - ?)) FROM store_history_count WHERE singleton=1)
         """
 
-        case query(db, sql, [keep]) do
-          [] -> :ok
-          [[serial | old]] -> pack_prefix(db, serial, old)
-        end
+        Enum.each(query(db, sql, [keep]), fn [serial | old] ->
+          :ok = pack_prefix(db, serial, old)
+        end)
     end
   end
 
@@ -216,11 +224,13 @@ defmodule ExGIP.Store.SQLite do
   # contiguous earlier observations. Preflight sizes before loading any bodies.
   defp pack_prefix(db, serial, key) do
     sql = """
-    SELECT min(seq),max(seq),count(*),sum(length(CAST(body AS BLOB)))
-    FROM events WHERE #{@history_key}
+    SELECT min(seq),count(*),sum(length(CAST(body AS BLOB)))
+    FROM events WHERE #{@history_key} AND seq < ?
     """
 
-    with [[1, n, n, bytes]] when n in 3..32 and bytes <= 262_144 <- query(db, sql, key),
+    with n when n in 3..32 <- one(db, "SELECT max(seq) FROM events WHERE #{@history_key}", key),
+         [[1, count, bytes]] when count == n - 1 and bytes <= 262_144 <-
+           query(db, sql, key ++ [n]),
          {:ok, packet} <- prefix_packet(db, key, n) do
       :ok =
         write(db, "UPDATE store_history SET packet=?,event_count=? WHERE serial=?", [
@@ -326,8 +336,12 @@ defmodule ExGIP.Store.SQLite do
   end
 
   defp terminal_candidates(db, before, limit) do
+    # A digest is only needed to remove a review. Avoid reading large request
+    # bodies in the common case of an empty review table.
+    body = if review_count(db) == 0, do: "NULL", else: "requests.body"
+
     sql = """
-    SELECT projection.sender, projection.recipient, projection.request_id, requests.body
+    SELECT projection.sender, projection.recipient, projection.request_id, #{body}
     FROM store_projection AS projection
     JOIN requests ON (requests.sender, requests.recipient, requests.id) =
       (projection.sender, projection.recipient, projection.request_id)
@@ -343,7 +357,8 @@ defmodule ExGIP.Store.SQLite do
   defp candidate_keys(db, statement, keys) do
     case DB.step(db, statement) do
       {:row, [sender, recipient, id, body]} ->
-        candidate_keys(db, statement, [[sender, recipient, id, Wire.digest(body)] | keys])
+        digest = if body, do: Wire.digest(body)
+        candidate_keys(db, statement, [[sender, recipient, id, digest] | keys])
 
       :done ->
         keys
@@ -388,25 +403,23 @@ defmodule ExGIP.Store.SQLite do
   @impl true
   @spec stats(connection()) :: ExGIP.Store.stats()
   def stats(db) do
-    [[tombstones, events]] =
-      query(
-        db,
-        "SELECT count, (SELECT count(*) FROM events) FROM store_tombstone_count WHERE singleton=1"
-      )
-
-    [[packed, archived, bytes]] =
+    [[requests, tombstones, reviews, events, packed, bytes]] =
       query(db, """
-      SELECT count(*),coalesce(sum(event_count),0),coalesce(sum(length(packet)),0)
-      FROM store_history WHERE packet IS NOT NULL
+      SELECT request_count, retired.count, reviews.count, events, archived, bytes
+      FROM store_metadata
+      JOIN store_tombstone_count AS retired USING (singleton)
+      JOIN store_review_count AS reviews USING (singleton)
+      JOIN store_history_count USING (singleton)
+      WHERE singleton=1
       """)
 
     %{
-      requests: request_count(db),
+      requests: requests,
       tombstones: tombstones,
-      events: events + archived,
+      events: events,
       archived_requests: packed,
       archive_bytes: bytes,
-      reviews: review_count(db),
+      reviews: reviews,
       memory_bytes: nil,
       disk_bytes: disk_bytes(db)
     }
@@ -425,7 +438,7 @@ defmodule ExGIP.Store.SQLite do
     :ok =
       DB.execute(db, """
       CREATE TEMP TABLE IF NOT EXISTS store_retiring (
-        sender TEXT NOT NULL, recipient TEXT NOT NULL, request_id TEXT NOT NULL, digest TEXT NOT NULL,
+        sender TEXT NOT NULL, recipient TEXT NOT NULL, request_id TEXT NOT NULL, digest TEXT,
         PRIMARY KEY(sender,recipient,request_id)) WITHOUT ROWID;
       """)
 
@@ -567,6 +580,8 @@ defmodule ExGIP.Store.SQLite do
         BEGIN UPDATE store_review_count SET count=count-1 WHERE singleton=1; END;
       """)
 
+    :ok = migrate_history_count(db)
+
     case Keyword.get(options, :hot_requests, :infinity) do
       :infinity -> :ok
       keep -> :ok = write(db, "INSERT INTO temp.history_policy VALUES (?)", [keep])
@@ -578,6 +593,51 @@ defmodule ExGIP.Store.SQLite do
     end
 
     {:ok, db}
+  end
+
+  # Maintain the logical event total across packing, restoring and deleting.
+  # Only the first open of a legacy database counts existing records. No
+  # transcript is expanded or rewritten during migration.
+  defp migrate_history_count(db) do
+    :ok =
+      DB.execute(db, """
+      CREATE TABLE IF NOT EXISTS store_history_count (
+        singleton INTEGER PRIMARY KEY CHECK(singleton=1), recent INTEGER NOT NULL,
+        archived INTEGER NOT NULL, events INTEGER NOT NULL, bytes INTEGER NOT NULL);
+      CREATE TRIGGER IF NOT EXISTS store_event_insert AFTER INSERT ON events
+        BEGIN UPDATE store_history_count SET events=events+1 WHERE singleton=1; END;
+      CREATE TRIGGER IF NOT EXISTS store_event_delete AFTER DELETE ON events
+        BEGIN UPDATE store_history_count SET events=events-1 WHERE singleton=1; END;
+      CREATE TRIGGER IF NOT EXISTS store_history_insert AFTER INSERT ON store_history
+        BEGIN UPDATE store_history_count SET
+          recent=recent+(new.packet IS NULL), archived=archived+(new.packet IS NOT NULL),
+          events=events+new.event_count, bytes=bytes+coalesce(length(new.packet),0)
+          WHERE singleton=1; END;
+      CREATE TRIGGER IF NOT EXISTS store_history_pack AFTER UPDATE OF packet,event_count ON store_history
+        BEGIN UPDATE store_history_count SET
+          recent=recent+(new.packet IS NULL)-(old.packet IS NULL),
+          archived=archived+(new.packet IS NOT NULL)-(old.packet IS NOT NULL),
+          events=events+new.event_count-old.event_count,
+          bytes=bytes+coalesce(length(new.packet),0)-coalesce(length(old.packet),0)
+          WHERE singleton=1; END;
+      CREATE TRIGGER IF NOT EXISTS store_history_delete AFTER DELETE ON store_history
+        BEGIN UPDATE store_history_count SET
+          recent=recent-(old.packet IS NULL), archived=archived-(old.packet IS NOT NULL),
+          events=events-old.event_count, bytes=bytes-coalesce(length(old.packet),0)
+          WHERE singleton=1; END;
+      """)
+
+    if one(db, "SELECT 1 FROM store_history_count WHERE singleton=1") == nil do
+      DB.execute(db, """
+      INSERT INTO store_history_count
+      SELECT 1, count(*)-count(packet), count(packet),
+             (SELECT count(*) FROM events)+coalesce(sum(event_count),0),
+             coalesce(sum(length(packet)),0)
+      FROM store_history
+      """)
+    else
+      :ok
+    end
   end
 
   defp backfill(db, migrated_at) do

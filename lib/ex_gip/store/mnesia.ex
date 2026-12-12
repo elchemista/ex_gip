@@ -8,6 +8,8 @@ defmodule ExGIP.Store.Mnesia do
 
   Set `compact: true` only after every reader of the table supports compact
   transcripts. New readers accept both layouts. The default is `false`.
+  Creating a table with `compact: true` also enables OTP row compression
+  in RAM for all domains on that table. Reopening preserves this property.
   """
 
   use ExGIP.Store.KeyValue
@@ -30,14 +32,14 @@ defmodule ExGIP.Store.Mnesia do
 
     with :ok <- validate_options(table, storage, timeout, compact, hot),
          {:ok, _apps} <- Application.ensure_all_started(:mnesia),
-         :ok <- create_table(table, storage),
+         :ok <- create_table(table, storage, compact),
          :ok <- wait_for_table(table, timeout),
          :ok <- validate_table(table, storage) do
       {:ok,
        %KeyValue{
          adapter: __MODULE__,
          location: table,
-         owner: owner,
+         owner: :binary.copy(owner),
          compact: compact,
          hot_requests: hot
        }}
@@ -112,13 +114,18 @@ defmodule ExGIP.Store.Mnesia do
 
   defp validate_options(_, _, _, _, _), do: {:error, :invalid_mnesia_options}
 
-  defp create_table(table, storage) do
+  defp create_table(table, storage, compact) do
     options = [
       {storage, [node()]},
       {:type, :ordered_set},
       {:attributes, @attributes},
       {:majority, true}
     ]
+
+    # This applies only to first creation. Reopening a shared table never
+    # changes its RAM layout or requires rewriting the persistent schema.
+    options =
+      if compact, do: [{:storage_properties, [ets: [:compressed]]} | options], else: options
 
     case :mnesia.create_table(table, options) do
       {:atomic, :ok} -> :ok

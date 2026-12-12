@@ -8,22 +8,19 @@ defmodule ExGIP.SpectreExample.MixProject do
       elixir: "~> 1.19",
       deps: [
         {:ex_gip, path: "../..", override: true},
-        bridge(),
+        source(:spectre_gip, "SPECTRE_GIP_PATH", "db4f5aa69191efddae6e296779fa85307052c248"),
+        source(:spectre, "SPECTRE_PATH", "e406947f8315375c10afbe637108bf2c8eee0300"),
+        source(:ex_gam, "SPECTRE_EX_GAM_PATH", "34c35370430aed33bdb56cf3493b56db17896472"),
         {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
         {:dialyxir, "~> 1.4", only: :dev, runtime: false}
       ]
     ]
   end
 
-  defp bridge do
-    case System.get_env("SPECTRE_GIP_PATH") do
-      nil ->
-        {:spectre_gip,
-         git: "https://github.com/elchemista/spectre_gip.git",
-         ref: "db4f5aa69191efddae6e296779fa85307052c248"}
-
-      path ->
-        {:spectre_gip, path: Path.expand(path, __DIR__)}
+  defp source(app, variable, revision) do
+    case System.get_env(variable) do
+      nil -> {app, git: "https://github.com/elchemista/#{app}.git", ref: revision, override: true}
+      path -> {app, path: Path.expand(path, __DIR__), override: true}
     end
   end
 end

@@ -5,7 +5,8 @@ defmodule ExGIP.Store.ETS do
   The gateway is the only transaction process and owns the table. An undo log
   restores touched records if an operation returns an error or raises. The
   table is reclaimed when the gateway exits. Short transcripts share a row
-  by default. Pass `compact: false` for separate event and identity rows.
+  by default and the table uses OTP row compression. Pass `compact: false`
+  for separate event and identity rows in an uncompressed table.
   """
 
   use ExGIP.Store.KeyValue
@@ -22,13 +23,14 @@ defmodule ExGIP.Store.ETS do
     hot = Keyword.get(options, :hot_requests, if(compact, do: 1_000, else: :infinity))
 
     if is_boolean(compact) and (hot == :infinity or (is_integer(hot) and hot > 0)) do
-      table = :ets.new(__MODULE__, [:ordered_set, :private])
+      flags = if compact, do: [:compressed], else: []
+      table = :ets.new(__MODULE__, [:ordered_set, :private | flags])
 
       {:ok,
        %KeyValue{
          adapter: __MODULE__,
          location: table,
-         owner: owner,
+         owner: :binary.copy(owner),
          compact: compact,
          hot_requests: hot
        }}
@@ -50,23 +52,22 @@ defmodule ExGIP.Store.ETS do
   @spec transaction(journal(), (-> result)) :: result when result: var
   def transaction(store, function) do
     journal = journal(store)
-    Process.put(journal, [])
+    parent = Process.put(journal, %{})
 
     try do
       case function.() do
         {:error, _} = error ->
-          undo(store)
+          undo(store, journal, parent)
           error
 
         result ->
+          commit(journal, parent)
           result
       end
     catch
       kind, reason ->
-        undo(store)
+        undo(store, journal, parent)
         :erlang.raise(kind, reason, __STACKTRACE__)
-    after
-      Process.delete(journal)
     end
   end
 
@@ -123,14 +124,24 @@ defmodule ExGIP.Store.ETS do
   defp track(store, key) do
     journal = journal(store)
 
+    # Keep only the original row. Rewriting a resource or an inline history
+    # must not pin all intermediate payloads until the transaction finishes.
     case Process.get(journal) do
       nil -> :ok
-      entries -> Process.put(journal, [{key, get(store, key)} | entries])
+      entries when is_map_key(entries, key) -> :ok
+      entries -> Process.put(journal, Map.put(entries, key, get(store, key)))
     end
   end
 
-  defp undo(store) do
-    Enum.each(Process.get(journal(store)), fn
+  defp commit(journal, nil), do: Process.delete(journal)
+
+  # On a nested commit, the original outer value wins for shared keys.
+  defp commit(journal, parent), do: Process.put(journal, Map.merge(Process.get(journal), parent))
+
+  defp undo(store, journal, parent) do
+    entries = if parent, do: Process.put(journal, parent), else: Process.delete(journal)
+
+    Enum.each(entries, fn
       {key, nil} -> :ets.delete(store.location, key)
       {key, value} -> :ets.insert(store.location, {key, value})
     end)
