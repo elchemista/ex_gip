@@ -139,7 +139,7 @@ defmodule ExGIP do
   def reconcile_external(server, peer, id, digest, result),
     do: GenServer.call(server, {:external, {:resolve, peer, id, digest, result}})
 
-  @doc "Lifetime request keys including tombstones, review usage and remaining admission capacity."
+  @doc "Lifetime keys, unpruned requests, reviews and remaining admission capacity."
   @spec capacity(gateway()) :: map()
   def capacity(server), do: GenServer.call(server, :capacity)
 

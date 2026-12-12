@@ -2,12 +2,19 @@ defmodule ExGIP.Store.KeyValue do
   @moduledoc false
 
   alias ExGIP.{Handle, Wire}
+  alias ExGIP.Store.Archive
 
   @enforce_keys [:adapter, :location, :owner]
-  defstruct [:adapter, :location, :owner]
+  defstruct [:adapter, :location, :owner, compact: false, hot_requests: :infinity]
 
   @type key :: {atom(), term(), term()}
-  @type t :: %__MODULE__{adapter: module(), location: reference() | atom(), owner: String.t()}
+  @type t :: %__MODULE__{
+          adapter: module(),
+          location: reference() | atom(),
+          owner: String.t(),
+          compact: boolean(),
+          hot_requests: pos_integer() | :infinity
+        }
   @type size :: %{memory_bytes: non_neg_integer() | nil, disk_bytes: non_neg_integer() | nil}
 
   @callback get(t(), key()) :: term()
@@ -26,6 +33,7 @@ defmodule ExGIP.Store.KeyValue do
       request: 2,
       remember: 3,
       request_count: 1,
+      live_request_count: 1,
       review_count: 1,
       event: 3,
       event_id?: 3,
@@ -61,8 +69,40 @@ defmodule ExGIP.Store.KeyValue do
     end
   end
 
+  @inline_events 8
+  @inline_bytes 8192
+
   @spec request(t(), [String.t()]) :: binary() | :pruned | nil
-  def request(store, key), do: get(store, {:request, key, nil})
+  def request(store, key) do
+    case get(store, {:request, key, nil}) do
+      nil -> archived_request(get(store, {:latest, key, nil}))
+      value -> value
+    end
+  end
+
+  defp archived_request({:archive, _, data}), do: elem(Archive.unpack(data), 0)
+  defp archived_request(_), do: nil
+
+  defp read_head(store, key) do
+    case get(store, {:latest, key, nil}) do
+      {:archive, head, data} -> {:inline, head, 0, elem(Archive.unpack(data), 1)}
+      previous -> previous
+    end
+  end
+
+  # Most terminal records are immutable. If the storage contract is used
+  # to append a correction, restore the exact body and indexes atomically.
+  defp writable_head(store, key) do
+    case get(store, {:latest, key, nil}) do
+      {:archive, head, data} ->
+        {raw, events} = Archive.unpack(data)
+        :ok = put(store, {:request, key, nil}, raw)
+        {:inline, head, @inline_bytes, events}
+
+      previous ->
+        previous
+    end
+  end
 
   @spec remember(t(), [String.t()], binary()) :: :ok
   def remember(store, key, raw) do
@@ -73,24 +113,54 @@ defmodule ExGIP.Store.KeyValue do
   @spec request_count(t()) :: non_neg_integer()
   def request_count(store), do: counters(store).requests
 
+  @spec live_request_count(t()) :: non_neg_integer()
+  def live_request_count(store) do
+    counts = counters(store)
+    counts.requests - counts.tombstones
+  end
+
   @spec review_count(t()) :: non_neg_integer()
   def review_count(store), do: counters(store).reviews
 
+  # Small transcripts share a single row with the head. Cap both copying
+  # and lookup costs. Large or legacy transcripts keep the indexed layout.
+
   @spec event(t(), [String.t()], pos_integer()) :: binary() | nil
   def event(store, key, sequence) do
-    case get(store, {:event, key, trunc(sequence)}) do
+    position = trunc(sequence)
+
+    case read_head(store, key) do
+      {:inline, {last, _, _}, _, events} when position in 1..last//1 ->
+        elem(Enum.at(events, last - position), 0)
+
+      {_, _, _} ->
+        indexed_event(store, key, position)
+
+      _ ->
+        nil
+    end
+  end
+
+  defp indexed_event(store, key, position) do
+    case get(store, {:event, key, position}) do
       {raw, _id} -> raw
       nil -> nil
     end
   end
 
   @spec event_id?(t(), [String.t()], String.t()) :: boolean()
-  def event_id?(store, key, id), do: get(store, {:event_id, key, id}) == true
+  def event_id?(store, key, id) do
+    case read_head(store, key) do
+      {:inline, _, _, events} -> List.keymember?(events, id, 1)
+      _ -> get(store, {:event_id, key, id}) == true
+    end
+  end
 
   @spec latest(t(), [String.t()]) :: binary() | nil
   def latest(store, key) do
-    case get(store, {:latest, key, nil}) do
-      {sequence, _, _} -> event(store, key, sequence)
+    case read_head(store, key) do
+      {:inline, _, _, [{raw, _} | _]} -> raw
+      {sequence, _, _} -> indexed_event(store, key, sequence)
       nil -> nil
     end
   end
@@ -102,14 +172,56 @@ defmodule ExGIP.Store.KeyValue do
     # JSON Schema accepts integral floats. The index has one key per position.
     sequence = event |> Map.fetch!("sequence") |> trunc()
     id = event |> Map.fetch!("id") |> detach()
-    previous = get(store, {:latest, key, nil})
+    previous = writable_head(store, key)
 
-    update_pending(store, key, previous, status)
-    update_terminal(store, key, previous, status, observed_at)
-    :ok = put(store, {:event, key, sequence}, {detach(raw), id})
-    :ok = put(store, {:event_id, key, id}, true)
-    :ok = put(store, {:latest, key, nil}, {sequence, status, observed_at})
+    update_pending(store, key, header(previous), status)
+    update_terminal(store, key, header(previous), status, observed_at)
+    head = {sequence, status, observed_at}
+    :ok = save_event(store, key, previous, head, {detach(raw), id})
     count(store, :events, 1)
+  end
+
+  defp header({:archive, head, _}), do: head
+  defp header({:inline, head, _, _}), do: head
+  defp header(head), do: head
+
+  defp save_event(%{compact: true} = store, key, nil, {1, _, _} = head, item) do
+    save_event(store, key, {:inline, {0, nil, nil}, 0, []}, head, item)
+  end
+
+  defp save_event(
+         store,
+         key,
+         {:inline, {last, _, _}, bytes, events},
+         {seq, _, _} = head,
+         {raw, id} = item
+       ) do
+    size = bytes + byte_size(raw) + byte_size(id)
+
+    if store.compact and seq == last + 1 and seq <= @inline_events and size <= @inline_bytes do
+      put(store, {:latest, key, nil}, {:inline, head, size, [item | events]})
+    else
+      # In the same adapter transaction, spill once. Future appends update
+      # only the new event, its identity and the head, regardless of length.
+      events
+      |> Enum.reverse()
+      |> Enum.with_index(1)
+      |> Enum.each(fn {event, n} ->
+        write_indexed(store, key, n, event)
+      end)
+
+      save_event(store, key, :indexed, head, item)
+    end
+  end
+
+  defp save_event(store, key, _, {sequence, _, _} = head, item) do
+    :ok = write_indexed(store, key, sequence, item)
+    put(store, {:latest, key, nil}, head)
+  end
+
+  defp write_indexed(store, key, position, {_raw, id} = item) do
+    :ok = put(store, {:event, key, position}, item)
+    put(store, {:event_id, key, id}, true)
   end
 
   @spec pending(t(), String.t(), Handle.t() | nil, pos_integer()) :: [Handle.t()]
@@ -174,7 +286,8 @@ defmodule ExGIP.Store.KeyValue do
   end
 
   @spec stats(t()) :: map()
-  def stats(store), do: Map.merge(counters(store), store.adapter.size(store))
+  def stats(store),
+    do: counters(store) |> Map.merge(store.adapter.size(store)) |> Map.merge(Archive.stats(store))
 
   # Retained keys must not pin the original packet through a sub-binary.
   defp detach_key(key), do: Enum.map(key, &detach/1)
@@ -250,11 +363,11 @@ defmodule ExGIP.Store.KeyValue do
 
   defp update_terminal(store, key, previous, status, observed_at) do
     case previous do
-      {_, old, time} when old in @terminal -> delete(store, {:prune, {time, key}, nil})
+      {_, old, time} when old in @terminal -> Archive.forget(store, {:prune, {time, key}, nil})
       _ -> :ok
     end
 
-    if status in @terminal, do: put(store, {:prune, {observed_at, key}, nil}, true)
+    if status in @terminal, do: Archive.track(store, {:prune, {observed_at, key}, nil})
   end
 
   defp purge_transcript(store, {:prune, {_, key}, nil} = index) do
@@ -262,8 +375,18 @@ defmodule ExGIP.Store.KeyValue do
 
     :ok = delete_review(store, digest)
 
-    {sequence, _, _} = get(store, {:latest, key, nil})
+    latest = get(store, {:latest, key, nil})
+    {sequence, _, _} = header(latest)
+    if match?({n, _, _} when is_integer(n), latest), do: purge_indexed(store, key, sequence)
 
+    :ok = delete(store, {:latest, key, nil})
+    :ok = Archive.forget(store, index)
+    :ok = put(store, {:request, key, nil}, :pruned)
+    :ok = count(store, :events, -sequence)
+    count(store, :tombstones, 1)
+  end
+
+  defp purge_indexed(store, key, sequence) do
     # GIP journals only contiguous observations. Point deletes keep cleanup
     # proportional to the number of retained events for this request.
     Enum.each(1..sequence, fn position ->
@@ -272,11 +395,5 @@ defmodule ExGIP.Store.KeyValue do
       :ok = delete(store, {:event_id, key, id})
       :ok = delete(store, event_key)
     end)
-
-    :ok = delete(store, {:latest, key, nil})
-    :ok = delete(store, index)
-    :ok = put(store, {:request, key, nil}, :pruned)
-    :ok = count(store, :events, -sequence)
-    count(store, :tombstones, 1)
   end
 end

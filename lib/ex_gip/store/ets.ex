@@ -4,7 +4,8 @@ defmodule ExGIP.Store.ETS do
 
   The gateway is the only transaction process and owns the table. An undo log
   restores touched records if an operation returns an error or raises. The
-  table is reclaimed when the gateway exits.
+  table is reclaimed when the gateway exits. Short transcripts share a row
+  by default. Pass `compact: false` for separate event and identity rows.
   """
 
   use ExGIP.Store.KeyValue
@@ -14,10 +15,26 @@ defmodule ExGIP.Store.ETS do
 
   @doc "Creates an empty, process-owned journal."
   @impl ExGIP.Store
-  @spec open(keyword(), String.t()) :: {:ok, journal()}
-  def open(_options, owner) do
-    table = :ets.new(__MODULE__, [:ordered_set, :private])
-    {:ok, %KeyValue{adapter: __MODULE__, location: table, owner: owner}}
+  @spec open(keyword(), String.t()) :: {:ok, journal()} | {:error, :invalid_ets_options}
+  def open(options, owner) do
+    compact = Keyword.get(options, :compact, true)
+
+    hot = Keyword.get(options, :hot_requests, if(compact, do: 1_000, else: :infinity))
+
+    if is_boolean(compact) and (hot == :infinity or (is_integer(hot) and hot > 0)) do
+      table = :ets.new(__MODULE__, [:ordered_set, :private])
+
+      {:ok,
+       %KeyValue{
+         adapter: __MODULE__,
+         location: table,
+         owner: owner,
+         compact: compact,
+         hot_requests: hot
+       }}
+    else
+      {:error, :invalid_ets_options}
+    end
   end
 
   @doc "Releases the gateway's ETS journal."

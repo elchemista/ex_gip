@@ -21,6 +21,8 @@ defmodule ExGIP.Store do
   @opaque t :: {module(), term()}
   @typedoc "Retained counts and estimated bytes available from the adapter."
   @type stats :: %{
+          optional(:archived_requests) => non_neg_integer(),
+          optional(:archive_bytes) => non_neg_integer(),
           requests: non_neg_integer(),
           tombstones: non_neg_integer(),
           events: non_neg_integer(),
@@ -74,13 +76,15 @@ defmodule ExGIP.Store do
   @callback stats(term()) :: stats()
   @doc "Counts all bound request keys, including tombstones. Prefer a transactional counter."
   @callback request_count(term()) :: non_neg_integer()
+  @doc "Counts requests with a retained body, including terminal requests awaiting pruning."
+  @callback live_request_count(term()) :: non_neg_integer()
   @doc "Counts retained local reviews. Prefer a transactional counter."
   @callback review_count(term()) :: non_neg_integer()
   @doc "Lists released inbound attempts still awaiting provider confirmation."
   @callback uncertain(term(), ExGIP.identity(), ExGIP.Handle.t() | nil, pos_integer()) :: [
               ExGIP.Handle.t()
             ]
-  @optional_callbacks request_count: 1, review_count: 1, uncertain: 4
+  @optional_callbacks request_count: 1, live_request_count: 1, review_count: 1, uncertain: 4
 
   @doc false
   @spec open(keyword(), ExGIP.identity(), (-> DateTime.t())) :: {:ok, t()} | {:error, term()}
@@ -192,6 +196,17 @@ defmodule ExGIP.Store do
     if function_exported?(module, :request_count, 1),
       do: module.request_count(ref),
       else: stats(store).requests
+  end
+
+  @doc false
+  @spec live_request_count(t()) :: non_neg_integer()
+  def live_request_count({module, ref} = store) do
+    if function_exported?(module, :live_request_count, 1) do
+      module.live_request_count(ref)
+    else
+      counts = stats(store)
+      counts.requests - counts.tombstones
+    end
   end
 
   @doc false

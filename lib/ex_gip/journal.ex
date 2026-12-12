@@ -3,12 +3,14 @@ defmodule ExGIP.Journal do
 
   @defaults [
     max_requests: 100_000,
+    max_live_requests: :infinity,
     max_reviews: 100_000,
     max_events: 256,
     max_document_bytes: 1_048_576
   ]
   @type limits :: %{
           max_requests: pos_integer() | :infinity,
+          max_live_requests: pos_integer() | :infinity,
           max_reviews: pos_integer() | :infinity,
           max_events: pos_integer(),
           max_document_bytes: pos_integer()
@@ -21,7 +23,8 @@ defmodule ExGIP.Journal do
     %{max_requests: requests, max_reviews: reviews, max_events: events, max_document_bytes: bytes} =
       limits
 
-    unless valid_capacity?(requests) and valid_capacity?(reviews) and
+    unless valid_capacity?(requests) and valid_capacity?(limits.max_live_requests) and
+             valid_capacity?(reviews) and
              is_integer(events) and events >= 3 and
              is_integer(bytes) and bytes >= 1024 do
       raise ArgumentError, "invalid journal limits"
@@ -47,9 +50,20 @@ defmodule ExGIP.Journal do
   @spec remember(ExGIP.Store.t(), limits(), ExGIP.Store.key(), binary()) ::
           :ok | {:error, :journal_full}
   def remember(store, limits, key, raw) do
-    if limits.max_requests == :infinity or ExGIP.Store.request_count(store) < limits.max_requests,
-      do: ExGIP.Store.remember(store, key, raw),
-      else: {:error, :journal_full}
+    # Called only for a new identity, inside the same transaction as the write.
+    # Existing requests can still advance or reconcile while either limit is full.
+    cond do
+      limits.max_requests != :infinity and
+          ExGIP.Store.request_count(store) >= limits.max_requests ->
+        {:error, :journal_full}
+
+      limits.max_live_requests != :infinity and
+          ExGIP.Store.live_request_count(store) >= limits.max_live_requests ->
+        {:error, :journal_full}
+
+      true ->
+        ExGIP.Store.remember(store, key, raw)
+    end
   end
 
   @spec document(limits(), binary()) :: :ok | {:error, :document_too_large}
@@ -71,6 +85,7 @@ defmodule ExGIP.Journal do
 
     %{
       requests: usage(stats.requests, limits.max_requests),
+      live_requests: usage(stats.requests - stats.tombstones, limits.max_live_requests),
       tombstones: stats.tombstones,
       reviews: usage(stats.reviews, limits.max_reviews)
     }

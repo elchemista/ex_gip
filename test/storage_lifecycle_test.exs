@@ -22,7 +22,7 @@ defmodule ExGIP.StorageLifecycleTest do
     end
 
     for {name, arity} <- ExGIP.Store.behaviour_info(:callbacks),
-        name not in [:open, :request_count, :review_count] do
+        name not in [:open, :request_count, :live_request_count, :review_count] do
       args = Macro.generate_arguments(arity, __MODULE__)
       @impl true
       defdelegate unquote(name)(unquote_splicing(args)), to: ETSStore
@@ -111,6 +111,77 @@ defmodule ExGIP.StorageLifecycleTest do
     assert {:error, :retired_request} = ExGIP.status(beta, :inbound, @alpha, handle.id)
     assert {:error, {:delivery_failed, _, :journal_full}} = Client.submit(client, request("new"))
     assert {:ok, 0} = ExGIP.prune(beta, before: @now)
+  end
+
+  for backend <- [:ets, :mnesia, :sqlite, :custom] do
+    test "#{backend} frees live capacity without releasing a retired identity", c do
+      store =
+        case unquote(backend) do
+          :ets ->
+            :ets
+
+          :sqlite ->
+            {:sqlite, database: Path.join(c.dir, "retained.sqlite3")}
+
+          :mnesia ->
+            on_exit(fn -> :mnesia.delete_table(:ex_gip_live_test) end)
+            {:mnesia, table: :ex_gip_live_test, compact: true}
+
+          :custom ->
+            {CustomStore, observer: self()}
+        end
+
+      alpha = gateway(@alpha, c, store: :ets)
+      beta = gateway(@beta, c, store: store, journal: [max_live_requests: 1, max_requests: 2])
+      client = Client.new(alpha, {Transport.Local, beta})
+      first = completed(client, beta, request("first"))
+
+      assert %{requests: %{remaining: 1}, live_requests: %{used: 1, status: :full}} =
+               ExGIP.capacity(beta)
+
+      assert {:error, {:delivery_failed, second, :journal_full}} =
+               Client.submit(client, request("second"))
+
+      assert {:ok, 1} = ExGIP.prune(beta, before: @now)
+      assert %{live_requests: %{remaining: 1}, tombstones: 1} = ExGIP.capacity(beta)
+      assert {:error, {:delivery_failed, ^first, :retired_request}} = Client.retry(client, first)
+      assert {:ok, ^second} = Client.retry(client, second)
+      assert {:ok, 0} = ExGIP.prune(beta, before: @now)
+      assert %{requests: %{status: :full}, live_requests: %{used: 1}} = ExGIP.capacity(beta)
+    end
+  end
+
+  test "live request limits must be positive or unlimited" do
+    for invalid <- [0, -1, false] do
+      assert_raise ArgumentError, fn -> ExGIP.Journal.configure(max_live_requests: invalid) end
+    end
+  end
+
+  for backend <- [:ets, :sqlite] do
+    test "#{backend} cold transcripts supply signed evidence and block replay after retirement",
+         c do
+      opts = [store: {unquote(backend), hot_requests: 1}, retention: false]
+      alpha = gateway(@alpha, c, opts)
+      beta = gateway(@beta, c, opts)
+      client = Client.new(alpha, {Transport.Local, beta})
+      raw = request("first")
+      handle = completed(client, beta, raw)
+      assert {:ok, original} = Client.status(client, handle)
+      assert {:ok, proof} = ExGIP.send_event(beta, @alpha, handle.id, 3)
+      assert {:ok, admission} = ExGIP.send_event(beta, @alpha, handle.id, 2)
+      completed(client, beta, request("second"))
+      assert %{archived_requests: 1, requests: 2, events: 6} = ExGIP.store_stats(alpha)
+      assert %{archived_requests: 1, requests: 2, events: 6} = ExGIP.store_stats(beta)
+      assert {:ok, ^proof} = ExGIP.send_event(beta, @alpha, handle.id, 3)
+      assert {:ok, ^admission} = ExGIP.send_event(beta, @alpha, handle.id, 2)
+      assert {:ok, ^original} = Client.status(client, handle)
+      assert {:ok, ^handle} = Client.retry(client, handle)
+      assert %{requests: 2, events: 6} = ExGIP.store_stats(beta)
+      assert {:ok, 2} = ExGIP.prune(beta, before: @now)
+
+      assert {:error, {:delivery_failed, ^handle, :retired_request}} =
+               Client.retry(client, handle)
+    end
   end
 
   test "pruning a caller projection keeps its saved identity unavailable for reuse", c do

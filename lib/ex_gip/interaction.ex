@@ -187,6 +187,10 @@ defmodule ExGIP.Interaction do
     cap = s.caps[r["capability"]]
 
     case Activation.execute(s, r, resources) do
+      :external when seq >= s.limits.max_events ->
+        # A release still needs an uncertain event and a terminal observation.
+        record(s, r, raw, seq, "declined", "history_limit")
+
       :external ->
         if cap["governance"]["effects"] == [] or Map.has_key?(s, :local_service_key),
           do: {:error, :external_effect_unavailable},

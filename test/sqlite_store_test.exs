@@ -46,6 +46,83 @@ defmodule ExGIP.SQLiteStoreTest do
     assert :ok = SQLite.close(reopened)
   end
 
+  test "folded event history survives rollback, reopen, corrections and retirement", %{
+    tmp_dir: dir
+  } do
+    file = Path.join(dir, "history.sqlite3")
+
+    assert {:error, :invalid_sqlite_options} =
+             SQLite.open([database: file, hot_requests: 0], @owner)
+
+    {:ok, db} = SQLite.open([database: file, hot_requests: 1], @owner)
+    old = [@peer, @owner, "z"]
+    new = [@peer, @owner, "a"]
+
+    finish = fn ->
+      SQLite.remember(db, new, "new")
+      append(db, new, 1, "declined", 10)
+    end
+
+    SQLite.transaction(db, fn ->
+      SQLite.remember(db, old, "body")
+      append(db, old, 1, "received")
+      append(db, old, 2, "admitted")
+      append(db, old, 3, "completed", 10)
+    end)
+
+    original = SQLite.event(db, old, 2)
+    latest = SQLite.latest(db, old)
+
+    assert {:error, :rollback} =
+             SQLite.transaction(db, fn ->
+               finish.()
+               assert %{archived_requests: 1, events: 4} = SQLite.stats(db)
+               {:error, :rollback}
+             end)
+
+    assert %{archived_requests: 0, events: 3} = SQLite.stats(db)
+    :ok = SQLite.transaction(db, finish)
+    :ok = SQLite.close(db)
+    {:ok, db} = SQLite.open([database: file], @owner)
+    assert %{archived_requests: 1, events: 4, archive_bytes: bytes} = SQLite.stats(db)
+    assert bytes > 0
+    assert SQLite.latest(db, old) == latest
+    assert SQLite.request(db, old) == "body"
+    assert SQLite.event(db, old, 2) == original
+    assert SQLite.event(db, old, 4) == nil
+    assert SQLite.event(db, old, 0) == nil
+    assert SQLite.event_id?(db, old, "event-2")
+    refute SQLite.event_id?(db, old, "invalid")
+
+    SQLite.transaction(db, fn ->
+      :ok = append(db, old, 4, "failed", 12)
+      assert %{archived_requests: 0, events: 5} = SQLite.stats(db)
+      assert SQLite.event(db, old, 2) == original
+      assert SQLite.prune(db, 12, 10) == 2
+      assert SQLite.request(db, old) == :pruned
+    end)
+
+    :ok = SQLite.close(db)
+  end
+
+  test "a short terminal result and an open request stay readable during rotation" do
+    {:ok, db} = SQLite.open([database: ":memory:", hot_requests: 1], @owner)
+
+    SQLite.transaction(db, fn ->
+      for id <- ["closed", "new", "pending"] do
+        key = [@peer, @owner, id]
+        SQLite.remember(db, key, id)
+        append(db, key, 1, if(id == "pending", do: "uncertain", else: "failed"), 10)
+      end
+
+      assert %{archived_requests: 0, events: 3} = SQLite.stats(db)
+      assert 2 == SQLite.prune(db, 10, 4)
+      assert is_binary(SQLite.latest(db, [@peer, @owner, "pending"]))
+    end)
+
+    SQLite.close(db)
+  end
+
   test "an installation without the optional SQLite driver explains how to enable it" do
     ebin = Application.app_dir(:ex_gip, "ebin")
 
@@ -184,15 +261,21 @@ defmodule ExGIP.SQLiteStoreTest do
       assert SQLite.request(db, key) == ~s({"existing":"request"})
       assert SQLite.review(db, Wire.digest(SQLite.request(db, key))) == "{}"
       assert [%Handle{peer: @peer, id: "open"}] = SQLite.pending(db, @owner, nil, 10)
+      assert SQLite.live_request_count(db) == 2
       assert SQLite.prune(db, 99, 5) == 0
       assert SQLite.prune(db, 100, 5) == 1
       assert :pruned = SQLite.request(db, key)
       assert nil == SQLite.review(db, Wire.digest(~s({"existing":"request"})))
       assert SQLite.request_count(db) == 2
+      assert SQLite.live_request_count(db) == 1
     end)
 
+    # Simulate the previous schema with an already retired request.
+    :ok = DB.execute(db, "DROP TRIGGER store_count_retired; DROP TABLE store_tombstone_count;")
     assert :ok = SQLite.close(db)
     assert {:ok, reopened} = SQLite.open(later, @owner)
+    assert SQLite.live_request_count(reopened) == 1
+    assert %{requests: 2, tombstones: 1} = SQLite.stats(reopened)
 
     assert :pruned =
              SQLite.transaction(reopened, fn ->

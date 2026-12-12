@@ -66,7 +66,12 @@ The pending index contains inbox requests whose latest status is `received`, `ne
 
 For each retiring transcript, derive the review key with `ExGIP.Wire.digest/1` from the stored request bytes. Atomically replace the body with a tombstone, remove the observation rows and indexes, and delete the associated review. A retired key remains reserved, so `request/2` always returns `:pruned` for it. Keep current resources and relationships. A separate bounded pass removes up to `limit` reviews with request deadlines at or before the same cutoff, including reviews for proposals that never arrived. Return only the number of retired transcripts.
 
-`c:ExGIP.Store.stats/1` returns the keys `:requests`, `:tombstones`, `:events`, `:reviews`, `:memory_bytes` and `:disk_bytes`. The request count includes tombstones. An observation counts once even if it has several indexes. Report size in bytes or use `nil` when the backend cannot supply that estimate. `request_count/1` and `review_count/1` are optional. The gateway falls back to the counts in `stats/1`. Maintain them transactionally to keep quota checks efficient.
+`c:ExGIP.Store.stats/1` returns the keys `:requests`, `:tombstones`, `:events`, `:reviews`, `:memory_bytes` and `:disk_bytes`. The request count includes tombstones. Count each observation once even when several share a row or use multiple indexes. Report size in bytes or use `nil` when the backend cannot supply that estimate.
+
+`request_count/1`, `live_request_count/1` and `review_count/1` are optional.
+The gateway falls back to `stats/1` and computes live requests as
+`requests - tombstones`. Update counts transactionally with the journal.
+An aborted prune must leave both the transcript and its live slot intact.
 
 ## Verify the adapter
 

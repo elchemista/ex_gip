@@ -5,6 +5,9 @@ defmodule ExGIP.Store.Mnesia do
   Use `:storage` to choose `:ram_copies` or `:disc_copies`. The latter requires
   a disk schema initialized on this node before Mnesia starts. `:table` selects
   an existing compatible table or a table to create. Mnesia is node-wide.
+
+  Set `compact: true` only after every reader of the table supports compact
+  transcripts. New readers accept both layouts. The default is `false`.
   """
 
   use ExGIP.Store.KeyValue
@@ -19,16 +22,25 @@ defmodule ExGIP.Store.Mnesia do
   @impl ExGIP.Store
   @spec open(keyword(), String.t()) :: {:ok, journal()} | {:error, term()}
   def open(options, owner) do
+    compact = Keyword.get(options, :compact, false)
+    hot = Keyword.get(options, :hot_requests, :infinity)
     table = Keyword.get(options, :table, @table)
     storage = Keyword.get(options, :storage, :ram_copies)
     timeout = Keyword.get(options, :timeout, 5_000)
 
-    with :ok <- validate_options(table, storage, timeout),
+    with :ok <- validate_options(table, storage, timeout, compact, hot),
          {:ok, _apps} <- Application.ensure_all_started(:mnesia),
          :ok <- create_table(table, storage),
          :ok <- wait_for_table(table, timeout),
          :ok <- validate_table(table, storage) do
-      {:ok, %KeyValue{adapter: __MODULE__, location: table, owner: owner}}
+      {:ok,
+       %KeyValue{
+         adapter: __MODULE__,
+         location: table,
+         owner: owner,
+         compact: compact,
+         hot_requests: hot
+       }}
     end
   end
 
@@ -92,12 +104,13 @@ defmodule ExGIP.Store.Mnesia do
     }
   end
 
-  defp validate_options(table, storage, timeout)
-       when is_atom(table) and table not in [nil, :schema] and
+  defp validate_options(table, storage, timeout, compact, hot)
+       when is_boolean(compact) and (hot == :infinity or (is_integer(hot) and hot > 0)) and
+              is_atom(table) and table not in [nil, :schema] and
               storage in [:ram_copies, :disc_copies] and is_integer(timeout) and timeout > 0,
        do: :ok
 
-  defp validate_options(_, _, _), do: {:error, :invalid_mnesia_options}
+  defp validate_options(_, _, _, _, _), do: {:error, :invalid_mnesia_options}
 
   defp create_table(table, storage) do
     options = [

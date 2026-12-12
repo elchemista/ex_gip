@@ -17,10 +17,23 @@ A journey writes a review, submits a signed read-only proposal, advances the rec
 
 The script measures a warmup phase and a larger measured phase. It records counts, table storage, directory bytes and gateway process memory after each phase. It then prunes all eligible interactions on both gateways in batches of at most 1,000. The separate optional OTP `cprof` pass counts calls into selected gateway and store modules. It runs after the timing and memory snapshots. Each phase reports p50 and p95 in microseconds.
 
+To compare layouts in fresh test journals, run both commands with the same
+workload. The JSON reports the effective `compact` setting. SQLite uses its
+own schema and ignores the compact switch. All three stores accept
+`--hot-requests 1000`. Use `--hot-requests 0` to disable archival in the
+benchmark. For a fair comparison of the two event layouts alone, keep
+archival disabled in both runs.
+
+```sh
+MIX_ENV=test mix run bench/storage.exs --backends ets,mnesia --warmup 20 --count 320 --no-compact --hot-requests 0
+MIX_ENV=test mix run bench/storage.exs --backends ets,mnesia --warmup 20 --count 320 --compact --hot-requests 0
+```
+
 ## Reading the counters
 
 | Counter | Scope |
 | --- | --- |
+| `table_rows` | Physical ETS or Mnesia records, including indexes and counters. Count the shared Mnesia value once. Compare `events` for the number of logical observations. |
 | `memory_bytes` | ETS allocator words converted to bytes. For Mnesia this is the shared table total, reported by each domain. Add the ETS values across domains and count the Mnesia value once. Large reference-counted binaries can live outside the table allocation. |
 | `vm_binary_bytes` | Binary allocation for the BEAM, including payloads retained outside ETS. It varies with garbage collection and unrelated BEAM allocation. |
 | `gateway_process_bytes` | Sum of reported process memory for the two gateways after an explicit collection. This is measured separately from the table. |
@@ -29,7 +42,7 @@ The script measures a warmup phase and a larger measured phase. It records count
 
 SQLite may keep freed pages for future writes. New databases use incremental vacuum, so it can also release some pages during bounded cleanup. Mnesia records durable deletes in its logs. The script records the immediate disk total and a second observation after an explicit local log dump. The dump runs on the temporary benchmark node and can leave history in the table log. [Mnesia log dump](https://www.erlang.org/doc/apps/mnesia/mnesia.html#dump_log/0)
 
-## Reference run
+## Reference run with separate event rows
 
 Elixir 1.20.4, OTP 29, Linux x86-64 on an Intel Core Ultra 5 125H with four BEAM schedulers. Each run warmed up with 200 distinct requests and measured 2,000 more. The current adapters ran sequentially in one BEAM. The legacy row uses the same workload in a separate BEAM on the original SQLite-only implementation. Timings are a snapshot of one host and workload. Use the script with representative payloads and disks for capacity decisions.
 

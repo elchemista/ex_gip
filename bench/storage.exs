@@ -2,6 +2,8 @@ Code.require_file("../examples/domains.exs", __DIR__)
 
 defmodule ExGIP.StorageBenchmark do
   @moduledoc false
+  # Optional OTP Tools dependency, checked at runtime when profiling is requested.
+  @compile {:no_warn_undefined, :cprof}
 
   alias ExGIP.{Client, Example}
   alias ExGIP.Transport.Local
@@ -16,7 +18,14 @@ defmodule ExGIP.StorageBenchmark do
   def run(args) do
     {opts, [], []} =
       OptionParser.parse(args,
-        strict: [backends: :string, count: :integer, warmup: :integer, profile_count: :integer]
+        strict: [
+          backends: :string,
+          count: :integer,
+          warmup: :integer,
+          profile_count: :integer,
+          compact: :boolean,
+          hot_requests: :integer
+        ]
       )
 
     Logger.configure(level: :warning)
@@ -36,7 +45,14 @@ defmodule ExGIP.StorageBenchmark do
 
       results =
         Enum.map(selected, fn backend ->
-          measure(Map.fetch!(@backends, backend), directory, warmup, count, profile_count)
+          measure(
+            Map.fetch!(@backends, backend),
+            directory,
+            warmup,
+            count,
+            profile_count,
+            Keyword.take(opts, [:compact, :hot_requests])
+          )
         end)
 
       report = %{
@@ -64,14 +80,14 @@ defmodule ExGIP.StorageBenchmark do
     :ok = :mnesia.create_schema([node()])
   end
 
-  defp measure(backend, directory, warmup, count, profile_count) do
+  defp measure(backend, directory, warmup, count, profile_count, layout) do
     keys = Example.keys()
     base = Example.doc(@edge, "request")
     relation = Example.doc(@edge, "relation")
     {:ok, clock} = Agent.start_link(fn -> @now end)
 
     start = fn owner ->
-      opts = options(backend, clock)
+      opts = options(backend, clock, layout)
       {:ok, gateway} = ExGIP.start_link(Example.options(owner, keys, directory, opts))
       gateway
     end
@@ -93,6 +109,7 @@ defmodule ExGIP.StorageBenchmark do
 
       %{
         backend: backend,
+        compact: compact_mode(backend, beta),
         warmup: cold,
         load: loaded,
         after_warmup: initial,
@@ -109,12 +126,18 @@ defmodule ExGIP.StorageBenchmark do
     end
   end
 
-  defp options(backend, clock) do
+  defp options(backend, clock, layout) do
     common = [clock: fn -> Agent.get(clock, &Function.identity/1) end, retention: false]
 
+    overrides =
+      if layout[:hot_requests] == 0,
+        do: Keyword.put(layout, :hot_requests, :infinity),
+        else: layout
+
     case backend do
-      :mnesia -> Keyword.put(common, :store, {:mnesia, [storage: :disc_copies]})
-      _ -> Keyword.put(common, :store, backend)
+      :ets -> Keyword.put(common, :store, {:ets, overrides})
+      :mnesia -> Keyword.put(common, :store, {:mnesia, [storage: :disc_copies] ++ overrides})
+      :sqlite -> Keyword.put(common, :store, {:sqlite, Keyword.take(overrides, [:hot_requests])})
     end
   end
 
@@ -180,10 +203,25 @@ defmodule ExGIP.StorageBenchmark do
       vm_binary_bytes: :erlang.memory(:binary),
       vm_total_bytes: :erlang.memory(:total),
       store_directory_bytes: storage_size(backend, directory),
-      alpha: ExGIP.store_stats(alpha),
-      beta: ExGIP.store_stats(beta)
+      alpha: journal_stats(backend, alpha),
+      beta: journal_stats(backend, beta)
     }
   end
+
+  defp compact_mode(:sqlite, _gateway), do: nil
+  defp compact_mode(_, gateway), do: journal(gateway).compact
+
+  defp journal_stats(:sqlite, gateway), do: ExGIP.store_stats(gateway)
+
+  defp journal_stats(backend, gateway) do
+    table = journal(gateway).location
+    rows = if backend == :ets, do: :ets.info(table, :size), else: :mnesia.table_info(table, :size)
+    Map.put(ExGIP.store_stats(gateway), :table_rows, rows)
+  end
+
+  # Inspect the test gateways outside the timed workload. Keep adapter
+  # implementation details out of the public, logical Store counters.
+  defp journal(gateway), do: elem(:sys.get_state(gateway).store, 1)
 
   defp storage_size(:ets, _directory), do: 0
 

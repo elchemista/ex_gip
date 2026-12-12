@@ -96,6 +96,33 @@ defmodule ExGIP.ClientTest do
     assert %{requests: %{used: 1, remaining: 99_999}, tombstones: 0} = ExGIP.capacity(c.beta)
   end
 
+  test "last history slot closes an external request without handing it off", c do
+    stop_supervised!(@beta)
+
+    opts =
+      Keyword.merge(c.beta_options,
+        adapter: External,
+        external_worker: self(),
+        journal: [max_events: 3]
+      )
+
+    beta = start_supervised!({ExGIP, opts}, id: @beta)
+    client = local(c.alpha, beta)
+    request = proposal("external-limit")
+    assert :ok = review(beta, request)
+    assert {:ok, handle} = Client.submit(client, request)
+    assert {:ok, %{"status" => "admitted"}} = ExGIP.advance(beta, @alpha, handle.id)
+    assert {:error, :history_limit} = ExGIP.release_external(beta, @alpha, handle.id)
+
+    assert {:ok, %{"status" => "declined", "reason" => "history_limit", "sequence" => 3} = event} =
+             ExGIP.advance(beta, @alpha, handle.id)
+
+    assert {:ok, ^event} = Client.sync(client, handle)
+    assert [] == ExGIP.pending(beta)
+    assert [] == ExGIP.uncertain(beta)
+    assert {:error, :invalid_transition} = ExGIP.release_external(beta, @alpha, handle.id)
+  end
+
   test "one external release, restart, invalid evidence and confirmed settlement", c do
     stop_supervised!(@beta)
 
@@ -103,7 +130,7 @@ defmodule ExGIP.ClientTest do
       Keyword.merge(c.beta_options,
         adapter: External,
         external_worker: self(),
-        journal: [max_requests: 1, max_reviews: :infinity]
+        journal: [max_requests: 1, max_live_requests: 1, max_reviews: :infinity]
       )
 
     beta = start_supervised!({ExGIP, opts}, id: @beta)
@@ -123,6 +150,8 @@ defmodule ExGIP.ClientTest do
     stop_supervised!(@beta)
     beta = start_supervised!({ExGIP, opts}, id: @beta)
     assert [%Handle{peer: @alpha, id: "external"} = released] = ExGIP.uncertain(beta)
+    assert {:ok, 0} = ExGIP.prune(beta, before: DateTime.utc_now())
+    assert %{live_requests: %{used: 1, status: :full}, tombstones: 0} = ExGIP.capacity(beta)
     assert [] = ExGIP.uncertain(beta, after: released)
     assert {:error, :invalid_transition} = ExGIP.release_external(beta, @alpha, h.id)
     assert {:ok, %{"status" => "uncertain", "sequence" => 3}} = ExGIP.advance(beta, @alpha, h.id)

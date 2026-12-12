@@ -8,7 +8,196 @@ defmodule ExGIP.OTPStoreTest do
   @peer "https://alpha.example"
   @third "https://gamma.example"
 
+  test "compact storage options must be booleans" do
+    assert {:error, :invalid_ets_options} = ETS.open([compact: :auto], @owner)
+    assert {:error, :invalid_mnesia_options} = Mnesia.open([compact: :auto], @owner)
+    assert {:error, :invalid_ets_options} = ETS.open([hot_requests: 0], @owner)
+    assert {:error, :invalid_mnesia_options} = Mnesia.open([hot_requests: -1], @owner)
+  end
+
   for adapter <- [ETS, Mnesia] do
+    test "#{inspect(adapter)} archives by completion order and restores bytes even after rollback" do
+      adapter = unquote(adapter)
+
+      {:ok, store} =
+        adapter.open([table: :ex_gip_archive, compact: true, hot_requests: 1], @owner)
+
+      on_exit(fn -> cleanup(adapter, store) end)
+      [old, recent, uncertain] = for id <- ["z", "a", "m"], do: [@peer, @owner, id]
+      body = String.duplicate("the original request ", 30)
+
+      adapter.transaction(store, fn ->
+        for key <- [old, recent, uncertain] do
+          :ok = adapter.remember(store, key, body)
+          add(adapter, store, key, 1, "received", 10)
+        end
+
+        add(adapter, store, old, 2, "completed", 11)
+        add(adapter, store, uncertain, 2, "uncertain", 11)
+        assert %{archived_requests: 0} = adapter.stats(store)
+      end)
+
+      assert {:error, :rollback} =
+               adapter.transaction(store, fn ->
+                 add(adapter, store, recent, 2, "completed", 11)
+                 assert %{archived_requests: 1} = adapter.stats(store)
+                 {:error, :rollback}
+               end)
+
+      adapter.transaction(store, fn ->
+        assert %{archived_requests: 0, events: 5} = adapter.stats(store)
+        assert adapter.latest(store, recent) == "1:received"
+        add(adapter, store, recent, 2, "completed", 11)
+        assert %{archived_requests: 1, archive_bytes: bytes, events: 6} = adapter.stats(store)
+        assert bytes > 0 and bytes < byte_size(body)
+        assert {:archive, {2, "completed", 11}, _} = adapter.get(store, {:latest, old, nil})
+        assert {:inline, _, _, _} = adapter.get(store, {:latest, recent, nil})
+        assert adapter.request(store, old) == body
+        assert adapter.event(store, old, 1) == "1:received"
+        assert adapter.latest(store, old) == "2:completed"
+        assert adapter.event_id?(store, old, "event-2")
+        refute adapter.event_id?(store, old, "missing")
+        assert adapter.event(store, old, 3) == nil
+        assert [%Handle{id: "m"}] = adapter.uncertain(store, @owner, nil, 1)
+        assert adapter.prune(store, 11, 10) == 2
+
+        assert %{archived_requests: 0, archive_bytes: 0, tombstones: 2, events: 2} =
+                 adapter.stats(store)
+
+        assert adapter.request(store, old) == :pruned
+        assert adapter.latest(store, uncertain) == "2:uncertain"
+      end)
+    end
+
+    test "#{inspect(adapter)} archived indexed transcripts allow a later store update" do
+      adapter = unquote(adapter)
+
+      {:ok, store} =
+        adapter.open([table: :ex_gip_archive_indexed, compact: false, hot_requests: 1], @owner)
+
+      on_exit(fn -> cleanup(adapter, store) end)
+      first = [@peer, @owner, "indexed"]
+      second = [@peer, @owner, "second"]
+      body = String.duplicate("receipt", 80)
+
+      adapter.transaction(store, fn ->
+        for key <- [first, second] do
+          :ok = adapter.remember(store, key, body)
+          for n <- 1..8, do: add(adapter, store, key, n, "received", 10)
+          add(adapter, store, key, 9, "alternative", 11)
+        end
+
+        assert adapter.get(store, {:event, first, 3}) == nil
+        assert adapter.get(store, {:event_id, first, "event-3"}) == nil
+        assert adapter.event(store, first, 3) == "3:received"
+        add(adapter, store, first, 10, "completed", 12)
+        assert adapter.request(store, first) == body
+        assert adapter.latest(store, first) == "10:completed"
+        assert adapter.event_id?(store, first, "event-3")
+        assert adapter.event(store, first, 9) == "9:alternative"
+        assert %{archived_requests: 1, events: 19} = adapter.stats(store)
+        assert adapter.prune(store, 11, 2) == 1
+        assert adapter.request(store, second) == :pruned
+        assert adapter.prune(store, 12, 2) == 1
+      end)
+    end
+
+    test "#{inspect(adapter)} an oversized history keeps its indexed representation" do
+      adapter = unquote(adapter)
+      {:ok, store} = adapter.open([table: :ex_gip_archive_large, hot_requests: 1], @owner)
+      on_exit(fn -> cleanup(adapter, store) end)
+      long = [@peer, @owner, "long"]
+      big = [@peer, @owner, "large"]
+      last = [@peer, @owner, "last"]
+
+      adapter.transaction(store, fn ->
+        :ok = adapter.remember(store, long, "request")
+        for n <- 1..32, do: add(adapter, store, long, n, "received", 1)
+        add(adapter, store, long, 33, "completed", 1)
+        :ok = adapter.remember(store, big, "request")
+        event = %{"sequence" => 1, "id" => "id", "status" => "completed"}
+        :ok = adapter.append(store, big, event, String.duplicate("x", 270_000), 2)
+        :ok = adapter.remember(store, last, "last")
+        add(adapter, store, last, 1, "declined", 3)
+        assert %{archived_requests: 0} = adapter.stats(store)
+        assert byte_size(adapter.latest(store, big)) == 270_000
+        assert adapter.event(store, long, 3) == "3:received"
+        assert adapter.prune(store, 4, 3) == 3
+      end)
+    end
+
+    test "#{inspect(adapter)} short histories share a row and spill atomically at the event limit" do
+      adapter = unquote(adapter)
+      {:ok, store} = adapter.open([table: :ex_gip_small_history, compact: true], @owner)
+      on_exit(fn -> cleanup(adapter, store) end)
+      key = [@peer, @owner, "inline"]
+
+      adapter.transaction(store, fn ->
+        :ok = adapter.remember(store, key, "original")
+        for n <- 1..8, do: add(adapter, store, key, n, "received", n)
+        assert {:inline, {8, "received", 8}, _, _} = adapter.get(store, {:latest, key, nil})
+        assert nil == adapter.get(store, {:event, key, 1})
+        assert adapter.event(store, key, 1) == "1:received"
+        assert adapter.event(store, key, 8) == "8:received"
+        assert adapter.event(store, key, 9) == nil
+        assert adapter.event_id?(store, key, "event-1")
+        refute adapter.event_id?(store, key, "event-9")
+      end)
+
+      assert {:error, :rollback} =
+               adapter.transaction(store, fn ->
+                 add(adapter, store, key, 9, "completed", 9)
+                 assert {9, "completed", 9} = adapter.get(store, {:latest, key, nil})
+                 {:error, :rollback}
+               end)
+
+      adapter.transaction(store, fn ->
+        assert {:inline, _, _, _} = adapter.get(store, {:latest, key, nil})
+        assert nil == adapter.get(store, {:event_id, key, "event-1"})
+        assert adapter.latest(store, key) == "8:received"
+        assert adapter.prune(store, 100, 1) == 0
+        add(adapter, store, key, 9, "uncertain", 9)
+        assert [%Handle{id: "inline"}] = adapter.uncertain(store, @owner, nil, 1)
+        assert adapter.prune(store, 100, 1) == 0
+        add(adapter, store, key, 10, "completed", 10)
+
+        for n <- 1..10 do
+          assert adapter.event_id?(store, key, "event-#{n}")
+          assert adapter.event(store, key, n) != nil
+        end
+
+        assert %{events: 10, requests: 1} = adapter.stats(store)
+        assert adapter.prune(store, 10, 1) == 1
+        assert adapter.request(store, key) == :pruned
+        assert %{events: 0, requests: 1, tombstones: 1} = adapter.stats(store)
+        refute adapter.event_id?(store, key, "event-1")
+      end)
+    end
+
+    test "#{inspect(adapter)} large documents and legacy rows stay individually indexed" do
+      adapter = unquote(adapter)
+      {:ok, store} = adapter.open([table: :ex_gip_large_history, compact: true], @owner)
+      on_exit(fn -> cleanup(adapter, store) end)
+
+      adapter.transaction(store, fn ->
+        for source <- ["large", "legacy", "switched"] do
+          key = [@peer, @owner, source]
+          :ok = adapter.remember(store, key, "original")
+          add(adapter, %{store | compact: source != "legacy"}, key, 1, "received", 1)
+          raw = if source == "large", do: String.duplicate("a", 8192), else: "small"
+          event = %{"id" => "id-2", "sequence" => 2, "status" => "completed"}
+          target = %{store | compact: source != "switched"}
+          assert adapter.latest(target, key) == "1:received"
+          :ok = adapter.append(target, key, event, raw, 2)
+          assert {2, "completed", 2} = adapter.get(target, {:latest, key, nil})
+          assert adapter.event_id?(target, key, "event-1")
+          assert adapter.event_id?(target, key, "id-2")
+          assert adapter.event(target, key, 1) == "1:received"
+          assert adapter.event(target, key, 2) == raw
+        end
+      end)
+    end
+
     test "#{inspect(adapter)} maintains ordered indexes and prunes terminal transcripts and orphan reviews" do
       adapter = unquote(adapter)
       {:ok, store} = adapter.open([table: :ex_gip_test_retention], @owner)
@@ -250,11 +439,20 @@ defmodule ExGIP.OTPStoreTest do
     """
 
     write = """
+    store = %{store | compact: true, hot_requests: 1}
     Mnesia.transaction(store, fn ->
       :ok = Mnesia.remember(store, key, "record")
       :ok = Mnesia.put_resources(store, "resource")
       :ok = Mnesia.append(store, key, %{"id" => "event", "status" => "completed", "sequence" => 1}, "outcome", 40)
       1 = Mnesia.prune(store, 40, 100)
+      live = List.replace_at(key, 2, "live")
+      :ok = Mnesia.remember(store, live, "another")
+      :ok = Mnesia.append(store, live, %{"id" => "next", "status" => "uncertain", "sequence" => 1}, "hold", 41)
+      for id <- ["archive", "current"] do
+        ref = List.replace_at(key, 2, id)
+        :ok = Mnesia.remember(store, ref, String.duplicate("payload", 100))
+        :ok = Mnesia.append(store, ref, %{"id" => id, "status" => "completed", "sequence" => 1}, "proof", 42)
+      end
     end)
     :stopped = :mnesia.stop()
     """
@@ -269,7 +467,17 @@ defmodule ExGIP.OTPStoreTest do
       :pruned = Mnesia.request(store, key)
       "resource" = Mnesia.resources(store)
       nil = Mnesia.latest(store, key)
-      %{requests: 1, tombstones: 1, events: 0, disk_bytes: bytes} = Mnesia.stats(store)
+      live = List.replace_at(key, 2, "live")
+      "hold" = Mnesia.latest(store, live)
+      "hold" = Mnesia.event(store, live, 1)
+      true = Mnesia.event_id?(store, live, "next")
+      3 = Mnesia.live_request_count(store)
+      ref = List.replace_at(key, 2, "archive")
+      "proof" = Mnesia.event(store, ref, 1)
+      true = Mnesia.request(store, ref) == String.duplicate("payload", 100)
+      %{requests: 4, tombstones: 1, events: 3, archived_requests: 1, disk_bytes: bytes} = Mnesia.stats(store)
+      2 = Mnesia.prune(store, 42, 3)
+      :pruned = Mnesia.request(store, ref)
       true = bytes > 0
     end)
     :stopped = :mnesia.stop()
@@ -282,6 +490,13 @@ defmodule ExGIP.OTPStoreTest do
              System.cmd("elixir", ["-pa", app_ebin, "-e", restart <> read],
                env: [{"ERL_FLAGS", "+S 2:2"}]
              )
+  end
+
+  defp stored_id(ETS, store, :event_id) do
+    [{_, {:inline, _, _, [{_, id}]}}] =
+      :ets.match_object(store.location, {{:latest, [@peer, @owner, :_], nil}, :_})
+
+    id
   end
 
   defp stored_id(ETS, store, tag) do
