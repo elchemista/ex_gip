@@ -20,7 +20,7 @@ defmodule ExGIP.SpectreExample.MixProject do
       nil ->
         {:spectre_gip,
          git: "https://github.com/elchemista/spectre_gip.git",
-         ref: "59d54bcd59ed33f7c0ceb20bc789df9ecac5d667"}
+         ref: "db4f5aa69191efddae6e296779fa85307052c248"}
 
       path ->
         {:spectre_gip, path: Path.expand(path, __DIR__)}

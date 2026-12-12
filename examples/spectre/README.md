@@ -10,7 +10,7 @@ mix run demo.exs
 ```
 
 The example requires Elixir 1.19 or later. It loads the real
-[SpectreGIP](https://github.com/elchemista/spectre_gip/tree/59d54bcd59ed33f7c0ceb20bc789df9ecac5d667)
+[SpectreGIP](https://github.com/elchemista/spectre_gip/tree/db4f5aa69191efddae6e296779fa85307052c248)
 adapter at a fixed commit. The ExGIP dependency is always this checkout.
 Set `SPECTRE_GIP_PATH` to an absolute path for local bridge development.
 The main ExGIP project has no dependency on Spectre.
